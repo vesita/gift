@@ -663,3 +663,20 @@ fn migrate_already_managed_is_noop() {
     assert!(!result.moved);
     assert_eq!(result.ownership_before, Ownership::Managed);
 }
+
+#[test]
+fn stale_rebase_head_without_rebase_directory_does_not_block_migration() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    write(&repo.join(".git/REBASE_HEAD"), "stale\n");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("残留 REBASE_HEAD 不应阻止迁移");
+    assert!(result.moved);
+    assert!(result.destination.join(".git/REBASE_HEAD").exists());
+}

@@ -890,16 +890,14 @@ fn worktree_dirty(repo: &Path) -> GiftResult<bool> {
 }
 
 fn operation_in_progress(repo: &Path) -> bool {
-    [
-        "MERGE_HEAD",
-        "REBASE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "BISECT_LOG",
-        "rebase-merge",
-        "rebase-apply",
-    ]
-    .iter()
-    .any(|name| git_path(repo, name).is_some_and(|path| path.exists()))
+    let direct = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "BISECT_LOG"]
+        .iter()
+        .any(|name| git_path(repo, name).is_some_and(|path| path.exists()));
+    // REBASE_HEAD 可能在 rebase 结束后残留；真正进行中的 rebase 一定带 rebase-merge 或 rebase-apply。
+    let rebase = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|name| git_path(repo, name).is_some_and(|path| path.exists()));
+    direct || rebase
 }
 
 fn git_path(repo: &Path, name: &str) -> Option<PathBuf> {
