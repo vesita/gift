@@ -7,7 +7,7 @@
 ## 快速开始
 
 ```bash
-cargo build --release -p gift-cli
+cargo build --release -p gift-cli -p gift-tui
 export PATH="$PWD/target/release:$PATH"
 
 gift init ~/workhub
@@ -20,9 +20,11 @@ gift status
 
 gift worktree remove demo feat/login
 gift project remove demo
+
+gift-tui --root ~/workhub
 ```
 
-也可以 `cargo install --path crates/gift-cli` 安装 `gift`。全局选项 `--root <DIR>` 可以指定控制目录；省略时从当前目录向上查找 `gift.toml`。
+也可以 `cargo install --path crates/gift-cli` 安装 `gift`，`cargo install --path crates/gift-tui` 安装 `gift-tui`。全局选项 `--root <DIR>` 可以指定控制目录；省略时从当前目录向上查找 `gift.toml`。
 
 ## 控制目录
 
@@ -99,13 +101,28 @@ gift [--root <控制目录>] status [项目] [--json]
 
 - `gift-core`：项目、Git、工作树、锁；不依赖终端。
 - `gift-cli`：参数组装与展示，业务语义全部在 core。
+- `gift-tui`：终端渲染与事件；不直接执行 Git 命令。
 - 只调用系统 `git`，解析 `--porcelain` / `-z` 输出；不引入第二套 Git 实现。
 - 清单是意图，Git 是运行态事实；`status` 每次从 Git 推导，不维护第二份状态缓存。
 - 清单写入先写临时文件、同步、再原子替换。
 
-## TUI 计划
+## TUI
 
-TUI 作为后续的 `gift-tui` crate，使用 `ratatui` + `crossterm`，只负责渲染和事件；项目、工作树、锁和流程操作仍走 `gift-core`。首版先保证 CLI 语义与测试，再接 TUI。
+`gift-tui` 是独立的终端界面，使用 `ratatui` + `crossterm`，只负责渲染和事件；项目、工作树、锁和操作仍走 `gift-core`。
+
+```bash
+gift-tui --root ~/workhub
+```
+
+键位：
+
+- `q` / `Esc`：退出；
+- `r`：刷新；
+- `Tab`：在项目列表和工作树列表之间切换焦点；
+- `↑/↓` 或 `j/k`：选择；
+- `d`：删除选中的干净工具管理工作树，按 `y` 确认、`n` 取消。
+
+TUI 的状态加载和删除在后台线程执行，不阻塞界面。TUI 不使用 `--force`，不创建分支；需要这些操作时用 CLI。`d` 只会删除项目 `worktree_root` 下、状态干净且不是 bare 的工作树；脏工作树、合并/变基中、外部工作树都会被拒绝。
 
 ## 开发
 
@@ -119,7 +136,6 @@ cargo test --workspace
 
 ## 尚未提供
 
-- TUI；
 - 自动合并、同步、门禁、发布流程；
 - 子模块初始化、提交模板、fetch/push；
 - 按路径删除 detached 工作树（首版按分支定位工具管理的工作树）；

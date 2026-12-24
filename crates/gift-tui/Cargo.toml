@@ -1,0 +1,18 @@
+[package]
+name = "gift-tui"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "gift 终端界面：项目与工作树状态"
+
+[[bin]]
+name = "gift-tui"
+path = "src/main.rs"
+
+[dependencies]
+gift-core = { workspace = true }
+clap = { workspace = true }
+ratatui = { workspace = true }
+
+[lints]
+workspace = true
