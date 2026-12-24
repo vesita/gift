@@ -65,7 +65,6 @@ impl Drop for LockGuard {
 #[derive(Debug)]
 pub struct Controller {
     root: PathBuf,
-    manifest: Manifest,
 }
 
 impl Controller {
@@ -100,8 +99,8 @@ impl Controller {
         if !manifest.is_file() {
             return Err(GiftError::NotInitialized(root));
         }
-        let manifest = Manifest::load(&manifest)?;
-        Ok(Self { root, manifest })
+        Manifest::load(&manifest)?;
+        Ok(Self { root })
     }
 
     pub fn root(&self) -> &Path {
@@ -218,7 +217,6 @@ impl Controller {
         };
         manifest.projects.insert(id.clone(), entry);
         manifest.save(&self.manifest_path())?;
-        self.manifest = manifest;
         let project = self.project(&id);
         drop(_lock);
         project
@@ -294,7 +292,6 @@ impl Controller {
                 )),
             });
         }
-        self.manifest = manifest;
         let project = self.project(&id);
         drop(_lock);
         project
@@ -337,7 +334,6 @@ impl Controller {
         }
         manifest.projects.remove(id);
         manifest.save(&self.manifest_path())?;
-        self.manifest = manifest;
         drop(_lock);
         Ok(())
     }
@@ -386,7 +382,6 @@ impl Controller {
             entry.path = PathBuf::from(PROJECTS_DIR).join(id);
             entry.ownership = Ownership::Managed;
             manifest.save(&self.manifest_path())?;
-            self.manifest = manifest;
             return Ok(MigrateResult {
                 id: id.to_string(),
                 source,
@@ -478,7 +473,6 @@ impl Controller {
             }
             return Err(error);
         }
-        self.manifest = manifest;
         Ok(MigrateResult {
             id: id.to_string(),
             source,
@@ -530,18 +524,27 @@ impl Controller {
                 .clone()
                 .unwrap_or_else(|| "无法执行 git --version".into()),
         });
+        let (manifest, manifest_error) = match self.reload_manifest() {
+            Ok(manifest) => (manifest, None),
+            Err(error) => (Manifest::default(), Some(error.to_string())),
+        };
         checks.push(DoctorCheck {
             name: "清单".into(),
-            status: if self.manifest_path().is_file() {
+            status: if manifest_error.is_none() {
                 DoctorStatus::Ok
             } else {
                 DoctorStatus::Error
             },
-            message: format!(
-                "{}；{} 个已登记项目",
-                self.manifest_path().display(),
-                self.manifest.projects.len()
-            ),
+            message: match &manifest_error {
+                Some(error) => {
+                    format!("无法读取 {}：{error}", self.manifest_path().display())
+                }
+                None => format!(
+                    "{}；{} 个已登记项目",
+                    self.manifest_path().display(),
+                    manifest.projects.len()
+                ),
+            },
         });
         let required_dirs = [
             STATE_DIR,
@@ -569,7 +572,7 @@ impl Controller {
             },
         });
 
-        for (id, entry) in &self.manifest.projects {
+        for (id, entry) in &manifest.projects {
             let project = match project_from_entry(&self.root, id, entry) {
                 Ok(project) => project,
                 Err(error) => {
@@ -709,23 +712,7 @@ impl Controller {
             (worktree_status(path), operation_state(path))
         });
         for ((index, _), (status, operation)) in targets.into_iter().zip(results) {
-            let row = &mut worktrees[index];
-            match status {
-                Ok(status) => {
-                    row.dirty = Some(status.dirty);
-                    row.upstream = status.upstream;
-                    row.ahead = status.ahead;
-                    row.behind = status.behind;
-                    row.changes = Some(status.changes);
-                    row.status_error = None;
-                }
-                Err(error) => {
-                    row.dirty = None;
-                    row.status_error = Some(error.to_string());
-                }
-            }
-            row.operation = operation.map(str::to_string);
-            row.operation_in_progress = row.operation.is_some();
+            Self::apply_worktree_status(&mut worktrees[index], status, operation);
         }
         Ok(worktrees)
     }
@@ -745,7 +732,17 @@ impl Controller {
         if row.bare || !row.path.exists() {
             return;
         }
-        match worktree_status(&row.path) {
+        let status = worktree_status(&row.path);
+        let operation = operation_state(&row.path);
+        Self::apply_worktree_status(row, status, operation);
+    }
+
+    fn apply_worktree_status(
+        row: &mut WorktreeInfo,
+        status: GiftResult<WorktreeStatus>,
+        operation: Option<&'static str>,
+    ) {
+        match status {
             Ok(status) => {
                 row.dirty = Some(status.dirty);
                 row.upstream = status.upstream;
@@ -759,7 +756,6 @@ impl Controller {
                 row.status_error = Some(error.to_string());
             }
         }
-        let operation = operation_state(&row.path);
         row.operation = operation.map(str::to_string);
         row.operation_in_progress = row.operation.is_some();
     }

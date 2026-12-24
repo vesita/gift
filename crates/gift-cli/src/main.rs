@@ -37,6 +37,9 @@ enum Commands {
         /// 控制目录；省略时用 --root，否则用当前目录
         #[arg(default_value = ".")]
         dir: PathBuf,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// 登记、查看或移除项目
@@ -107,6 +110,9 @@ enum ProjectCmd {
         /// 登记后立即把仓库迁移到 projects/<项目>（要求干净且没有链接工作树）
         #[arg(long = "move")]
         move_repo: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// 把已登记仓库移动到 projects/<项目> 并改为 managed
@@ -118,6 +124,9 @@ enum ProjectCmd {
         /// 只检查并显示计划，不移动仓库、不写清单
         #[arg(long)]
         dry_run: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// clone 到控制目录并登记（不递归初始化子模块）
@@ -132,6 +141,9 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// 列出已登记项目
@@ -155,6 +167,9 @@ enum ProjectCmd {
         /// 仓库不可读或仍有工作树时也移除登记（不删除任何数据）
         #[arg(long)]
         force: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -178,6 +193,9 @@ enum WorktreeCmd {
         /// 新分支的起点；只能和 --new 一起使用
         #[arg(long)]
         from: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// 删除工具管理的工作树；分支保留
@@ -190,10 +208,19 @@ enum WorktreeCmd {
         /// 只检查并显示将删除的工作树，不执行删除
         #[arg(long)]
         dry_run: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 
     /// 输出工作树路径，便于 shell 脚本和 cd
-    Path { project: String, branch: String },
+    Path {
+        project: String,
+        branch: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
 
     /// 清理项目里已不存在的工具管理工作树元数据
     Prune {
@@ -201,6 +228,9 @@ enum WorktreeCmd {
         /// 只显示将清理的元数据，不执行
         #[arg(long)]
         dry_run: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -217,9 +247,12 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> GiftResult<()> {
     match cli.command {
-        Commands::Init { dir } => {
+        Commands::Init { dir, json } => {
             let root = cli.root.unwrap_or(dir);
             let result = Controller::init(&root)?;
+            if json {
+                return print_json(&result);
+            }
             println!("已初始化控制目录: {}", result.root.display());
             println!("清单: {}", result.manifest_path.display());
             println!("下一步:");
@@ -238,6 +271,7 @@ fn run(cli: Cli) -> GiftResult<()> {
                     remote,
                     default_branch,
                     move_repo,
+                    json,
                 } => {
                     let project = controller.add_project(
                         &path,
@@ -250,9 +284,17 @@ fn run(cli: Cli) -> GiftResult<()> {
                     if move_repo {
                         match controller.migrate_project(&project.id, false, false) {
                             Ok(result) => {
-                                println!("已登记项目: {}", project.id);
-                                print_migration(&result);
-                                Ok(())
+                                if json {
+                                    let final_project = controller.project(&project.id)?.summary();
+                                    print_json(&ProjectAddResult {
+                                        project: final_project,
+                                        migration: Some(result),
+                                    })
+                                } else {
+                                    println!("已登记项目: {}", project.id);
+                                    print_migration(&result);
+                                    Ok(())
+                                }
                             }
                             Err(error) => {
                                 eprintln!(
@@ -262,22 +304,37 @@ fn run(cli: Cli) -> GiftResult<()> {
                                 Err(error)
                             }
                         }
+                    } else if json {
+                        print_json(&ProjectAddResult {
+                            project: project.summary(),
+                            migration: None,
+                        })
                     } else {
                         println!("已登记项目: {}", project.id);
                         print_project(&project.summary(), "");
                         Ok(())
                     }
                 }
-                ProjectCmd::Migrate { id, force, dry_run } => {
+                ProjectCmd::Migrate {
+                    id,
+                    force,
+                    dry_run,
+                    json,
+                } => {
                     let result = controller.migrate_project(&id, force, dry_run)?;
-                    print_migration(&result);
-                    Ok(())
+                    if json {
+                        print_json(&result)
+                    } else {
+                        print_migration(&result);
+                        Ok(())
+                    }
                 }
                 ProjectCmd::Clone {
                     url,
                     name,
                     remote,
                     default_branch,
+                    json,
                 } => {
                     let project = controller.clone_project(
                         &url,
@@ -287,9 +344,13 @@ fn run(cli: Cli) -> GiftResult<()> {
                             default_branch,
                         },
                     )?;
-                    println!("已克隆并登记项目: {}", project.id);
-                    print_project(&project.summary(), "");
-                    Ok(())
+                    if json {
+                        print_json(&project.summary())
+                    } else {
+                        println!("已克隆并登记项目: {}", project.id);
+                        print_project(&project.summary(), "");
+                        Ok(())
+                    }
                 }
                 ProjectCmd::List { json } => {
                     let projects: Vec<ProjectSummary> = controller
@@ -326,10 +387,14 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
-                ProjectCmd::Remove { id, force } => {
+                ProjectCmd::Remove { id, force, json } => {
                     controller.remove_project_force(&id, force)?;
-                    println!("已移除项目登记: {id}（仓库未删除，工作树也不删除）");
-                    Ok(())
+                    if json {
+                        print_json(&RemovedProject { id, removed: true })
+                    } else {
+                        println!("已移除项目登记: {id}（仓库未删除，工作树也不删除）");
+                        Ok(())
+                    }
                 }
             }
         }
@@ -351,6 +416,7 @@ fn run(cli: Cli) -> GiftResult<()> {
                     branch,
                     new,
                     from,
+                    json,
                 } => {
                     let worktree = controller.worktree_add(
                         &project,
@@ -360,7 +426,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                             from,
                         },
                     )?;
-                    if new {
+                    if json {
+                        return print_json(&worktree);
+                    } else if new {
                         println!(
                             "已创建分支与工作树: {branch} -> {}",
                             worktree.path.display()
@@ -375,9 +443,13 @@ fn run(cli: Cli) -> GiftResult<()> {
                     branch,
                     force,
                     dry_run,
+                    json,
                 } => {
                     if dry_run {
                         let target = controller.worktree_remove_check(&project, &branch, force)?;
+                        if json {
+                            return print_json(&target);
+                        }
                         println!(
                             "[dry-run] 将移除工作树: {branch} -> {}",
                             target.path.display()
@@ -385,19 +457,38 @@ fn run(cli: Cli) -> GiftResult<()> {
                         return Ok(());
                     }
                     let removed = controller.worktree_remove(&project, &branch, force)?;
-                    println!("已移除工作树: {branch} -> {}", removed.path.display());
-                    println!("分支保留: {branch}");
-                    Ok(())
+                    if json {
+                        print_json(&removed)
+                    } else {
+                        println!("已移除工作树: {branch} -> {}", removed.path.display());
+                        println!("分支保留: {branch}");
+                        Ok(())
+                    }
                 }
-                WorktreeCmd::Path { project, branch } => {
+                WorktreeCmd::Path {
+                    project,
+                    branch,
+                    json,
+                } => {
                     let path = controller.worktree_path(&project, &branch)?;
-                    println!("{}", path.display());
-                    Ok(())
+                    if json {
+                        print_json(&WorktreePath { path })
+                    } else {
+                        println!("{}", path.display());
+                        Ok(())
+                    }
                 }
-                WorktreeCmd::Prune { project, dry_run } => {
+                WorktreeCmd::Prune {
+                    project,
+                    dry_run,
+                    json,
+                } => {
                     let lines = controller.prune_worktrees(&project, dry_run)?;
-                    if lines.is_empty() {
+                    if json {
+                        print_json(&PruneResult { dry_run, lines })
+                    } else if lines.is_empty() {
                         println!("（没有可清理的工作树元数据）");
+                        Ok(())
                     } else {
                         for line in lines {
                             if dry_run {
@@ -406,8 +497,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                                 println!("{line}");
                             }
                         }
+                        Ok(())
                     }
-                    Ok(())
                 }
             }
         }
@@ -464,6 +555,30 @@ fn resolve_root(root: Option<PathBuf>) -> GiftResult<PathBuf> {
 struct JsonOutput<T> {
     schema_version: u32,
     data: T,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectAddResult {
+    project: ProjectSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration: Option<MigrateResult>,
+}
+
+#[derive(serde::Serialize)]
+struct RemovedProject {
+    id: String,
+    removed: bool,
+}
+
+#[derive(serde::Serialize)]
+struct WorktreePath {
+    path: PathBuf,
+}
+
+#[derive(serde::Serialize)]
+struct PruneResult {
+    dry_run: bool,
+    lines: Vec<String>,
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> GiftResult<()> {

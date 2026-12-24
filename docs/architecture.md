@@ -1,0 +1,171 @@
+# 架构与不变量
+
+gift 是任意 Git 仓库的多项目工作树控制器。它把“项目登记”和“工作树生命周期”放在一个控制目录里，但把仓库状态的事实来源留给 Git。
+
+## 目标与非目标
+
+目标：
+
+- 用一个控制目录登记多个 Git 仓库；
+- 在控制目录内创建、列出、删除工具管理工作树；
+- 把项目迁移、工作树状态和锁做成可审计、可脚本化的操作；
+- 默认保守，破坏性动作需要显式参数。
+
+非目标：
+
+- 不自动 `fetch`、`push`、创建 Tag、合并或变基；
+- 不自动删除分支、工作树或仓库；
+- 不执行项目脚本、hooks 或初始化命令；
+- 不引入第二套 Git 实现。
+
+## 分层
+
+- `gift-core`：项目、Git 子进程、工作树、锁、状态和诊断；不依赖终端。
+- `gift-cli`：参数组装、退出码和展示；业务语义在 core。
+- `gift-tui`：终端渲染和事件；项目/工作树操作调用 core。
+
+依赖方向是 `cli/tui → core`。`core` 不依赖 `ratatui`、`crossterm` 或终端环境。
+
+## 控制目录
+
+```text
+workhub/
+  .gift/
+    projects.toml
+    logs/
+    locks/
+  projects/
+  worktrees/<项目>/<分支>
+```
+
+- `.gift/projects.toml` 是意图清单，只记录项目登记和项目级配置。
+- `projects/` 是 managed 项目的主检出。
+- `worktrees/` 是工具创建的工作树；`worktrees/<项目>/` 是该项目的 `worktree_root`。
+- 分支里的 `/` 编码为 `~`，避免嵌套目录和 `foo`/`foo/bar` 冲突；Git 分支名不允许 `~`，因此编码是单射。
+
+清单字段：
+
+```toml
+version = 1
+
+[projects.demo]
+path = "projects/demo"
+ownership = "managed"
+remote = "origin"
+default_branch = "main"
+worktree_root = "worktrees/demo"
+```
+
+`ownership`：
+
+- `adopted`：登记现有仓库，不移动、不修改原仓库；
+- `managed`：由 `project clone` 或 `project migrate` 放到 `projects/<项目>`。
+
+## 清单是意图，Git 是事实
+
+`Controller` 不保存清单缓存。每次读取项目或工作树时从 `.gift/projects.toml` 重新加载；分支、工作树、脏状态、ahead/behind 和进行中的操作都从 Git 读取。这样不会出现“清单说没有工作树，但 Git 里已经有”的第二份状态。
+
+清单写入流程：
+
+1. 在清单目录创建临时文件；
+2. 写入并 `sync_all`；
+3. 原子替换目标文件；
+4. 尽力同步父目录（失败不改变已经落盘的事实）。
+
+清单加载会校验 `version` 和项目 ID；未知字段会被拒绝，避免静默丢数据。项目 ID 只允许字母、数字、`-` 和 `_`，且不能以 `-` 开头。
+
+## 锁模型
+
+- 锁文件放在 `.gift/locks/`；
+- 使用 `fcntl` 记录锁，并配合进程内 `HELD_LOCKS` 登记；
+- 不使用 `flock`：`git` 子进程在 fork/exec 之间可能短暂共享锁描述符，导致误拒；
+- 固定顺序：`root` 锁 → `project` 锁；
+- `worktree add/remove/prune` 只获取 project 锁；
+- `project remove` 在 root 锁内再获取 project 锁；
+- `migrate` 同时获取 root 和 project 锁。
+
+工作树操作在拿到 project 锁后重新读取清单，因此即使另一个进程刚刚移除了项目，也不会继续为一个已移除项目创建工作树。
+
+## 状态查询
+
+状态查询分两步：
+
+1. **拓扑**：`git worktree list --porcelain -z`，得到工作树路径、分支、HEAD、bare、locked、prunable，并计算 `primary`/`managed`。
+2. **状态**：对每个非 bare 且路径存在的工作树并行运行：
+   - `git status --porcelain=v2 --branch -z`；
+   - `git rev-parse --absolute-git-dir`。
+
+从 `git status` 一次解析出：
+
+- 脏/干净；
+- upstream、ahead、behind；
+- staged/unstaged/untracked/conflicted 数量；
+- 当前分支/HEAD。
+
+进行中的操作通过 git dir 里的标记判断：`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`BISECT_LOG`、`rebase-merge`、`rebase-apply`、`sequencer`。`REBASE_HEAD` 可能在 rebase 结束后残留，因此不单独作为进行中的依据。
+
+`worktree add/remove`、`migrate`、`project remove` 只查拓扑，不运行全量 `git status`；需要判断某个工作树是否脏时，只查目标工作树。
+
+单个项目仓库不可读时，`status`/`show` 会在对应 `ProjectStatus.error` 中报告，不会拖垮其他项目。
+
+## 工作树边界
+
+工具管理工作树必须同时满足：
+
+- 不是主检出；
+- 不是 bare；
+- 路径位于项目 `worktree_root` 下。
+
+`worktree remove` 还会拒绝：
+
+- 当前目录在工作树内；
+- 工作树正在合并、变基、拣选、回退或 bisect；
+- 工作树有未提交改动（`--force` 只能越过这一项）；
+- 工作树不在工具管理范围内。
+
+删除只移除工作树，不删除分支。`worktree prune` 只处理工具管理范围内的 prunable 元数据；发现外部 prunable 时要求用户直接用 `git worktree prune`。
+
+## 迁移与克隆
+
+`project clone`：
+
+1. 在 `projects/` 内创建临时目录；
+2. `git clone -- <url> <temp>`；
+3. `repo::inspect` 校验仓库、远端和默认分支；
+4. 原子移动到 `projects/<项目>`；
+5. 写入清单；写入失败时删除刚移动的目录并报错。
+
+失败不会留下半成品，也不会误删调用前已经存在的目标目录。错误输出会对 URL 的 userinfo 和 query 脱敏。
+
+`project migrate` 只移动同一文件系统内的仓库，拒绝链接工作树、子模块检出、进行中的操作和脏主工作树（`--force` 显式越过）。移动后会检查 Git 元数据可读；清单写入失败时尝试移回。
+
+## Git 子进程
+
+所有 Git 操作调用系统 `git`，解析 `--porcelain` / `-z` 输出。不引入 `git2` 或 `gix`，以免 hooks、LFS、submodule、credential helper 等行为与用户自己的 Git 分叉。
+
+子进程会清理 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE`、`GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_NAMESPACE`、`GIT_PREFIX`、`GIT_CEILING_DIRECTORIES`、`GIT_DISCOVERY_ACROSS_FILESYSTEM`、`GIT_OPTIONAL_LOCKS` 等环境变量。只读查询额外设置 `GIT_OPTIONAL_LOCKS=0` 和 `GIT_TERMINAL_PROMPT=0`。
+
+## 诊断与错误
+
+- `doctor` 只读检查控制目录、清单、项目仓库、工作树和锁文件，不自动修复；
+- `status`/`doctor` 按项目报告错误；
+- CLI 退出码：`0` 成功，`1` 运行时错误，`2` 参数错误；
+- 机器可读输出在 stdout，诊断和错误文本在 stderr。
+
+## 测试策略
+
+测试使用真实临时 Git 仓库，不使用 mock 替代 Git 行为。覆盖：
+
+- adopt/clone/migrate、bare、多项目隔离；
+- 脏工作树、外部工作树、主检出边界；
+- 合并/revert/sequencer 中保护；
+- clone 回滚、失效登记、尾随空格路径；
+- ahead/behind、prune、doctor；
+- JSON 输出契约。
+
+## 未来方向
+
+- 复制被忽略文件（显式、可审计、默认关闭）；
+- hooks 的 trust ledger；
+- TUI 内项目登记/移除；
+- Windows 锁和路径移植。

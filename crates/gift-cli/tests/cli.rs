@@ -789,3 +789,188 @@ fn git_dir_environment_does_not_redirect_commands() {
     let raw: Value = serde_json::from_slice(&output).expect("stdout 应是合法 JSON");
     assert_eq!(raw["data"][0]["project"]["id"], "demo");
 }
+
+#[test]
+fn mutation_commands_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let control = temp.path().join("control");
+
+    let init = json_stdout_raw(&["init", control.to_str().expect("UTF-8 路径"), "--json"]);
+    assert_eq!(init["schema_version"], 1);
+    assert_eq!(
+        init["data"]["manifest_path"],
+        control
+            .canonicalize()
+            .expect("控制目录路径")
+            .join(".gift/projects.toml")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+
+    let added = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(added["data"]["project"]["id"], "demo");
+    assert!(added["data"].get("migration").is_none());
+
+    let worktree = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "add",
+        "demo",
+        "feature",
+        "--json",
+    ]);
+    assert_eq!(worktree["data"]["branch"], "feature");
+    let path = worktree["data"]["path"].as_str().expect("工作树路径");
+
+    let path_json = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "path",
+        "demo",
+        "feature",
+        "--json",
+    ]);
+    assert_eq!(path_json["data"]["path"], path);
+
+    let dry_run = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "remove",
+        "demo",
+        "feature",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry_run["data"]["branch"], "feature");
+    assert!(Path::new(path).exists(), "dry-run 不应删除工作树");
+
+    let removed = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "remove",
+        "demo",
+        "feature",
+        "--json",
+    ]);
+    assert_eq!(removed["data"]["branch"], "feature");
+    assert!(!Path::new(path).exists());
+
+    let removed_project = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "remove",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(removed_project["data"]["id"], "demo");
+    assert_eq!(removed_project["data"]["removed"], true);
+}
+
+#[test]
+fn migrate_and_prune_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "stale"]);
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    let dry_run = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry_run["data"]["dry_run"], true);
+    assert_eq!(dry_run["data"]["moved"], true);
+    assert!(repo.exists(), "migrate dry-run 不应移动仓库");
+
+    let moved = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(moved["data"]["moved"], true);
+    assert!(!repo.exists());
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "add",
+        "demo",
+        "stale",
+    ])
+    .assert()
+    .success();
+    fs::remove_dir_all(control.join("worktrees/demo/stale")).expect("删除工作树目录");
+    let pruned = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "prune",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(pruned["data"]["dry_run"], false);
+    assert!(pruned["data"]["lines"].is_array());
+}
+
+#[test]
+fn project_add_move_json_includes_migration() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+
+    let result = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+        "--move",
+        "--json",
+    ]);
+    assert_eq!(result["data"]["project"]["ownership"], "managed");
+    assert_eq!(result["data"]["migration"]["moved"], true);
+    assert!(!repo.exists());
+}

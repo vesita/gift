@@ -24,13 +24,16 @@
 - 新增 `gift worktree path`、`gift shell init <bash|zsh|fish>`、`gift completions <shell>`。
 - 新增 `gift worktree prune`、`gift worktree remove --dry-run`、`gift project remove --force`。
 - JSON 输出统一为 `{"schema_version": 1, "data": ...}`；这是 0.1.0 原型期的破坏性变更。
+- `init`、`project add/clone/migrate/remove`、`worktree add/remove/path/prune` 都支持 `--json`；`project add --move --json` 会同时返回项目和迁移结果。
 - TUI 增加工作树详情、`/` 过滤、`?` 帮助、`o` 打开 shell、`e` 打开编辑器；长操作仍在后台线程执行。
+- 移除 `Controller` 的清单缓存，只保留磁盘清单作为事实来源；并行状态查询和单工作树查询复用同一套状态填充逻辑。
 
 ### 工程
 
 - 增加 GitHub Actions CI：fmt、clippy、test、shell 脚本语法检查。
 - 设置 `rust-version = "1.89"`。
-- 更新 README 与命令说明。
+- 拆分文档：`docs/architecture.md`、`docs/ai-integration.md`、`docs/json-api.md`；README 保留用户入口和命令导航。
+- 更新 README、AGENTS.md 与命令说明，明确机器接口、`--root`、`--json` 和 `--force` 的自动化边界。
 
 ### 说明
 

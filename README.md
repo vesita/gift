@@ -4,6 +4,13 @@
 
 `gift` 不依赖任何特定项目，也不要求仓库里有任何特定文件、分支模型或脚本；任何 Git 仓库都可以登记进来。
 
+## 文档
+
+- [架构与不变量](docs/architecture.md)：分层、控制目录、锁、状态查询和安全规则。
+- [AI 集成指南](docs/ai-integration.md)：非交互调用、推荐循环、错误处理和自动化注意事项。
+- [JSON API 参考](docs/json-api.md)：`--json` 输出契约和字段说明。
+- [变更记录](CHANGELOG.md)。
+
 ## 快速开始
 
 ```bash
@@ -80,18 +87,18 @@ worktree_root = "worktrees/demo"
 ## 命令
 
 ```text
-gift init [目录]
-gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--move]
-gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>]
-gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run]
+gift init [目录] [--json]
+gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--move] [--json]
+gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--json]
+gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run] [--json]
 gift [--root <控制目录>] project list [--json]
 gift [--root <控制目录>] project show <项目> [--json]
-gift [--root <控制目录>] project remove <项目> [--force]
+gift [--root <控制目录>] project remove <项目> [--force] [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
-gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>]
-gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run]
-gift [--root <控制目录>] worktree path <项目> <分支>
-gift [--root <控制目录>] worktree prune <项目> [--dry-run]
+gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
+gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
+gift [--root <控制目录>] worktree path <项目> <分支> [--json]
+gift [--root <控制目录>] worktree prune <项目> [--dry-run] [--json]
 gift [--root <控制目录>] status [项目] [--json]
 gift [--root <控制目录>] doctor [--json]
 gift shell init <bash|zsh|fish>
@@ -100,7 +107,7 @@ gift self bootstrap <控制目录> [--repo <gift源码>] [--name <名>]
 gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 ```
 
-`--json` 输出统一为 `{"schema_version": 1, "data": ...}`，便于脚本判断 schema 版本。
+`--json` 输出统一为 `{"schema_version": 1, "data": ...}`，便于脚本判断 schema 版本。读命令和变更命令都支持；`self` 命令和 shell 补全脚本仍是人类可读输出。
 
 Shell 集成：
 
@@ -110,6 +117,16 @@ gift cd demo feat/login
 ```
 
 `gift worktree path` 输出绝对路径，适合 `cd "$(gift worktree path ...)"`；`gift cd` 由 `gift shell init` 提供的 shell 函数实现。
+
+## AI / 自动化集成
+
+- 显式传 `--root`，不要依赖当前目录；
+- 机器读取只用 `--json`，并检查 `schema_version`；
+- 先读 `status --json`，再执行变更；删除前先用 `--dry-run`；
+- 不自动使用 `--force`；不自动 fetch/push/merge/删除分支；
+- 错误文本在 stderr，退出码 `0/1/2` 分别表示成功、运行时错误、参数错误。
+
+完整契约、示例循环和字段说明见 [AI 集成指南](docs/ai-integration.md) 与 [JSON API 参考](docs/json-api.md)。
 
 ## 保守规则
 
@@ -140,17 +157,15 @@ gift cd demo feat/login
 - Git 子进程会清理 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE` 等仓库定位变量，避免被调用方环境重定向；
 - 首版面向 Unix（Linux/macOS），因为锁和路径处理依赖 POSIX；Windows 当前无法直接编译，需要先移植锁实现。
 
-## 设计
+## 设计摘要
 
-- `gift-core`：项目、Git、工作树、锁；不依赖终端。
-- `gift-cli`：参数组装与展示，业务语义全部在 core。
-- `gift-tui`：终端渲染与事件；不直接执行 Git 命令。
-- 只调用系统 `git`，解析 `--porcelain` / `-z` 输出；不引入第二套 Git 实现。
-- 清单是意图，Git 是运行态事实；`status` 每次从 Git 推导，不维护第二份状态缓存。
-- 状态查询先读工作树拓扑，再并行探测脏状态、ahead/behind、上游和进行中的操作；`worktree add/remove` 等操作不需要为无关工作树运行 `git status`。
-- `doctor` 只做只读诊断，不自动修复；单个项目仓库不可读时，`status`/`doctor` 按项目报告错误而不是拖垮全部。
-- `.gift/` 是控制目录内部状态；`projects/` 和 `worktrees/` 是可见内容。managed 项目的 Git 元数据也在控制目录内；adopted 项目的 Git 元数据仍在外部仓库。
-- 清单写入先写临时文件、同步、再原子替换。
+- `gift-core` 不依赖终端；`gift-cli` 只做参数和展示；`gift-tui` 只做终端渲染和事件。
+- Git 操作一律走系统 `git`，解析 `--porcelain` / `-z`，不引入第二套 Git 实现。
+- 清单是意图，Git 是事实；`Controller` 不保存清单缓存，状态每次从 Git 推导。
+- 状态查询先读工作树拓扑，再并行探测脏状态、ahead/behind、上游和进行中的操作。
+- 锁使用 `fcntl` 记录锁，固定 `root → project` 顺序。
+
+完整的分层、锁模型、状态查询、安全边界和迁移/克隆流程见 [架构与不变量](docs/architecture.md)。
 
 ## TUI
 

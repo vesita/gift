@@ -24,3 +24,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 bash -n scripts/install.sh scripts/uninstall.sh
 ```
+
+## 文档
+
+- 用户入口是 `README.md`；架构与不变量在 `docs/architecture.md`；AI/自动化契约在 `docs/ai-integration.md`；JSON 字段在 `docs/json-api.md`。
+- 修改 CLI 参数或 JSON 字段时，同步更新 `docs/json-api.md`、`README.md` 和 `CHANGELOG.md`。
+- JSON 输出统一使用 `{"schema_version": 1, "data": ...}`；破坏性结构变化递增 `schema_version`，新增可选字段保持版本并允许调用方忽略未知字段。
+
+## 自动化 / AI 集成
+
+- 机器可读输出使用 `--json`；成功时 stdout 只放结果，诊断和错误放 stderr。
+- 自动化调用应显式传 `--root`，不要依赖当前目录发现控制目录。
+- 默认只读；`--force` 只在用户明确授权时使用，不能由自动化自行升级。
+- 新增命令尽量提供 `--json` 并保持非交互；删除类操作优先提供 `--dry-run`。
+- 不自动 fetch/push、合并、删除分支或执行项目脚本；这些边界不能为了“方便集成”而放宽。
