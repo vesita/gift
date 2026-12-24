@@ -160,7 +160,7 @@ TUI 的状态加载和删除在后台线程执行，不阻塞界面。TUI 不使
 gift 可以把自身仓库当普通项目来管理：
 
 ```bash
-gift self bootstrap ~/gift-hub --repo /path/to/gift-source
+gift self bootstrap ~/gift-hub --repo "$PWD"
 cd ~/gift-hub
 gift worktree add gift feat/example --new
 cd worktrees/gift/feat~example
