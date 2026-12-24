@@ -18,6 +18,7 @@ gift project add /path/to/other --name other --move
 gift worktree add demo feat/login --new
 gift worktree list demo
 gift status
+gift doctor
 
 gift worktree remove demo feat/login
 gift project remove demo
@@ -74,7 +75,7 @@ worktree_root = "worktrees/demo"
 
 `project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。迁移要求仓库位于同一文件系统、没有链接工作树、不是子模块检出、没有进行中的合并/变基；主工作树有未提交改动时需要显式 `--force`。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
 
-两种项目在 `project remove` 时都**只移除登记**，不删除仓库。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
+两种项目在 `project remove` 时都**只移除登记**，不删除仓库。默认情况下，项目还有工具管理工作树时拒绝移除登记；仓库不可读时也会报错。`--force` 可以越过这些检查，但仍只移除登记，不删除仓库或工作树。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
 
 ## 命令
 
@@ -85,14 +86,30 @@ gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远�
 gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run]
 gift [--root <控制目录>] project list [--json]
 gift [--root <控制目录>] project show <项目> [--json]
-gift [--root <控制目录>] project remove <项目>
+gift [--root <控制目录>] project remove <项目> [--force]
 gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>]
-gift [--root <控制目录>] worktree remove <项目> <分支> [--force]
+gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run]
+gift [--root <控制目录>] worktree path <项目> <分支>
+gift [--root <控制目录>] worktree prune <项目> [--dry-run]
 gift [--root <控制目录>] status [项目] [--json]
+gift [--root <控制目录>] doctor [--json]
+gift shell init <bash|zsh|fish>
+gift completions <shell>
 gift self bootstrap <控制目录> [--repo <gift源码>] [--name <名>]
 gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 ```
+
+`--json` 输出统一为 `{"schema_version": 1, "data": ...}`，便于脚本判断 schema 版本。
+
+Shell 集成：
+
+```bash
+eval "$(gift shell init bash)"   # zsh 同样可用；fish 用 gift shell init fish | source
+gift cd demo feat/login
+```
+
+`gift worktree path` 输出绝对路径，适合 `cd "$(gift worktree path ...)"`；`gift cd` 由 `gift shell init` 提供的 shell 函数实现。
 
 ## 保守规则
 
@@ -100,12 +117,13 @@ gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 
 - 不自动 `fetch`、`push`、创建 Tag、合并或变基；
 - 不删除分支：`worktree remove` 只删除工作树；
-- 不自动清理工作树或仓库：`project remove` 只移除登记；
+- 不自动清理工作树或仓库：`project remove` 只移除登记；`worktree prune` 需要显式执行，且实际清理时只处理工具管理范围内的 prunable 元数据；
 - `project migrate` 只移动仓库并更新清单；有链接工作树、子模块检出、合并/变基中时拒绝，脏主工作树默认拒绝（`--force` 显式越过）；
 - `project clone` 不递归初始化子模块；需要时由项目自己执行；
 - 不执行项目脚本；门禁、合并、子模块初始化等流程能力尚未提供；
 - `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；
-- `worktree remove` 只删除项目 `worktree_root` 下的工作树；脏工作树、合并/变基/拣选中的工作树拒绝删除，`--force` 才能显式越过未提交改动检查；
+- `worktree remove` 只删除项目 `worktree_root` 下的工作树；主检出、bare、外部工作树不会被视为工具管理；脏工作树、合并/变基/拣选/回退中的工作树拒绝删除，`--force` 只能显式越过未提交改动检查；
+- `worktree remove --dry-run` 只做检查；`worktree prune --dry-run` 只报告将清理的元数据；
 - 当前目录位于要删除的工作树内时拒绝删除；
 - Git hooks 会由 Git 自己触发；登记一个仓库即视为信任它；
 - 项目锁使用 `fcntl` 记录锁加进程内登记，避免 `git` 子进程在 fork/exec 之间共享锁描述符导致误拒。
@@ -119,7 +137,8 @@ gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 - 工作树目录名把分支里的 `/` 编码为 `~`（例如 `feat/login` → `worktrees/<项目>/feat~login`），避免嵌套路径，也便于在文件系统里直接看到分支；
 - 控制目录不能位于项目仓库内，项目也不能是控制目录本身；
 - 首版按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
-- 首版面向 Unix（Linux/macOS），因为锁使用 POSIX 记录锁；Windows 尚未验证。
+- Git 子进程会清理 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE` 等仓库定位变量，避免被调用方环境重定向；
+- 首版面向 Unix（Linux/macOS），因为锁和路径处理依赖 POSIX；Windows 当前无法直接编译，需要先移植锁实现。
 
 ## 设计
 
@@ -128,6 +147,8 @@ gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 - `gift-tui`：终端渲染与事件；不直接执行 Git 命令。
 - 只调用系统 `git`，解析 `--porcelain` / `-z` 输出；不引入第二套 Git 实现。
 - 清单是意图，Git 是运行态事实；`status` 每次从 Git 推导，不维护第二份状态缓存。
+- 状态查询先读工作树拓扑，再并行探测脏状态、ahead/behind、上游和进行中的操作；`worktree add/remove` 等操作不需要为无关工作树运行 `git status`。
+- `doctor` 只做只读诊断，不自动修复；单个项目仓库不可读时，`status`/`doctor` 按项目报告错误而不是拖垮全部。
 - `.gift/` 是控制目录内部状态；`projects/` 和 `worktrees/` 是可见内容。managed 项目的 Git 元数据也在控制目录内；adopted 项目的 Git 元数据仍在外部仓库。
 - 清单写入先写临时文件、同步、再原子替换。
 
@@ -141,16 +162,21 @@ gift-tui --root ~/workhub
 
 键位：
 
-- `q` / `Esc`：退出；
+- `q`：退出；
 - `r`：刷新；
 - `Tab`：在项目列表和工作树列表之间切换焦点；
 - `↑/↓` 或 `j/k`：选择；
 - `d`：删除选中的干净工具管理工作树，按 `y` 确认、`n` 取消。
 - `a`：为当前项目新建分支工作树，输入分支名后按 Enter；Esc 取消。只创建新分支，不切换已有分支。
+- `/`：过滤当前项目的工作树（按分支名或路径）；Enter 应用，Esc 取消；
+- `Esc`：有过滤时清除过滤，否则退出；
+- `o`：在选中的工作树中打开 `$SHELL`；
+- `e`：在选中的工作树中打开 `$VISUAL` / `$EDITOR`（默认 `vi`）；
+- `?`：显示帮助。
 
-TUI 的状态加载、删除和创建工作树在后台线程执行，不阻塞界面。TUI 不使用 `--force`；`a` 只创建新分支工作树，`d` 只会删除项目 `worktree_root` 下、状态干净且不是 bare 的工作树；脏工作树、合并/变基中、外部工作树都会被拒绝。已有分支的工作树创建、`--force` 等操作仍用 CLI。
+TUI 的状态加载、删除和创建工作树在后台线程执行，不阻塞界面。TUI 不使用 `--force`；`a` 只创建新分支工作树，`d` 只会删除项目 `worktree_root` 下、状态干净且不是 bare 的工作树；脏工作树、合并/变基/回退中、外部工作树都会被拒绝。已有分支的工作树创建、`--force` 等操作仍用 CLI。
 
-表现层借鉴 Oh My Posh 的做法：按终端能力选择颜色深度和图标集，用语义色板区分状态，用分段头部汇总项目/工作树/有改动数量，空状态和窄终端单独处理。
+工作树详情面板显示路径、归属、HEAD、上游、ahead/behind、改动统计、进行中的操作、锁定/prunable 原因和状态读取错误。表现层借鉴 Oh My Posh 的做法：按终端能力选择颜色深度和图标集，用语义色板区分状态，用分段头部汇总项目/工作树/有改动数量，空状态和窄终端单独处理。
 
 - `--color auto|always|never`：默认尊重 `NO_COLOR`，按 `COLORTERM` / `TERM` 判断 truecolor、256 色或 16 色；无颜色时选中项使用反显。
 - `--icons auto|ascii|nerd`：默认 ASCII，设置 `GIFT_TUI_ICONS=nerd` 或 `--icons nerd` 后使用 Nerd Font 图标；ASCII 模式不依赖特殊字体。
@@ -179,13 +205,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并中保护、分支路径编码和 JSON 输出。
+测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
 
 ## 尚未提供
 
 - 自动合并、同步、门禁、发布流程；
 - 子模块初始化、提交模板、fetch/push；
+- 复制被忽略文件、初始化脚本、hooks；
 - 跨文件系统迁移（会直接报错，需改用 `project clone`）；
 - 按路径删除 detached 工作树（首版按分支定位工具管理的工作树）；
+- TUI 内的项目登记/移除（使用 CLI）；
 - 删除项目仓库（首版只有移除登记）；
 - Windows 支持。

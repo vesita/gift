@@ -5,10 +5,11 @@ mod selfcmd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use gift_core::{
-    Controller, GiftError, GiftResult, MigrateResult, Ownership, ProjectOptions, ProjectStatus,
-    ProjectSummary, WorktreeAddOptions, WorktreeInfo, find_root,
+    Controller, DoctorReport, DoctorStatus, GiftError, GiftResult, MigrateResult, Ownership,
+    ProjectOptions, ProjectStatus, ProjectSummary, WorktreeAddOptions, WorktreeInfo, find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -59,12 +60,34 @@ enum Commands {
         json: bool,
     },
 
+    /// 检查控制目录、清单、项目仓库、工作树和锁
+    Doctor {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 生成 shell 补全脚本
+    Completions { shell: Shell },
+
+    /// shell 集成辅助
+    Shell {
+        #[command(subcommand)]
+        command: ShellCmd,
+    },
+
     /// 自举：登记 gift 自身仓库，或从 worktree 构建安装自身
     #[command(name = "self")]
     SelfTool {
         #[command(subcommand)]
         command: selfcmd::SelfCmd,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShellCmd {
+    /// 输出 shell 函数；用于 `gift cd <项目> <分支>`
+    Init { shell: Shell },
 }
 
 #[derive(Debug, Subcommand)]
@@ -127,7 +150,12 @@ enum ProjectCmd {
     },
 
     /// 只移除项目登记；不删除仓库、分支或工作树
-    Remove { id: String },
+    Remove {
+        id: String,
+        /// 仓库不可读或仍有工作树时也移除登记（不删除任何数据）
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -159,6 +187,20 @@ enum WorktreeCmd {
         /// 显式越过未提交改动检查（合并/变基中仍拒绝）
         #[arg(long)]
         force: bool,
+        /// 只检查并显示将删除的工作树，不执行删除
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// 输出工作树路径，便于 shell 脚本和 cd
+    Path { project: String, branch: String },
+
+    /// 清理项目里已不存在的工具管理工作树元数据
+    Prune {
+        project: String,
+        /// 只显示将清理的元数据，不执行
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -284,9 +326,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
-                ProjectCmd::Remove { id } => {
-                    controller.remove_project(&id)?;
-                    println!("已移除项目登记: {id}（仓库未删除）");
+                ProjectCmd::Remove { id, force } => {
+                    controller.remove_project_force(&id, force)?;
+                    println!("已移除项目登记: {id}（仓库未删除，工作树也不删除）");
                     Ok(())
                 }
             }
@@ -332,10 +374,39 @@ fn run(cli: Cli) -> GiftResult<()> {
                     project,
                     branch,
                     force,
+                    dry_run,
                 } => {
+                    if dry_run {
+                        let target = controller.worktree_remove_check(&project, &branch, force)?;
+                        println!(
+                            "[dry-run] 将移除工作树: {branch} -> {}",
+                            target.path.display()
+                        );
+                        return Ok(());
+                    }
                     let removed = controller.worktree_remove(&project, &branch, force)?;
                     println!("已移除工作树: {branch} -> {}", removed.path.display());
                     println!("分支保留: {branch}");
+                    Ok(())
+                }
+                WorktreeCmd::Path { project, branch } => {
+                    let path = controller.worktree_path(&project, &branch)?;
+                    println!("{}", path.display());
+                    Ok(())
+                }
+                WorktreeCmd::Prune { project, dry_run } => {
+                    let lines = controller.prune_worktrees(&project, dry_run)?;
+                    if lines.is_empty() {
+                        println!("（没有可清理的工作树元数据）");
+                    } else {
+                        for line in lines {
+                            if dry_run {
+                                println!("[dry-run] {line}");
+                            } else {
+                                println!("{line}");
+                            }
+                        }
+                    }
                     Ok(())
                 }
             }
@@ -355,6 +426,28 @@ fn run(cli: Cli) -> GiftResult<()> {
                 Ok(())
             }
         }
+        Commands::Doctor { json } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            let report = controller.doctor();
+            if json {
+                print_json(&report)?;
+            } else {
+                print_doctor(&report);
+            }
+            if report.has_errors() {
+                return Err(GiftError::Other("doctor 发现错误".into()));
+            }
+            Ok(())
+        }
+        Commands::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "gift", &mut std::io::stdout());
+            Ok(())
+        }
+        Commands::Shell { command } => {
+            let ShellCmd::Init { shell } = command;
+            print_shell_init(shell)
+        }
         Commands::SelfTool { command } => selfcmd::run(command),
     }
 }
@@ -367,10 +460,70 @@ fn resolve_root(root: Option<PathBuf>) -> GiftResult<PathBuf> {
     find_root(&cwd).ok_or(GiftError::NotInitialized(cwd))
 }
 
+#[derive(serde::Serialize)]
+struct JsonOutput<T> {
+    schema_version: u32,
+    data: T,
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> GiftResult<()> {
-    let text = serde_json::to_string_pretty(value)
+    let output = JsonOutput {
+        schema_version: 1,
+        data: value,
+    };
+    let text = serde_json::to_string_pretty(&output)
         .map_err(|e| GiftError::Other(format!("无法序列化 JSON：{e}")))?;
     println!("{text}");
+    Ok(())
+}
+
+fn print_doctor(report: &DoctorReport) {
+    println!("控制目录: {}", report.root.display());
+    if let Some(version) = &report.git_version {
+        println!("Git: {version}");
+    }
+    for check in &report.checks {
+        let label = match check.status {
+            DoctorStatus::Ok => "ok",
+            DoctorStatus::Warning => "warn",
+            DoctorStatus::Error => "error",
+        };
+        println!("[{label}] {}: {}", check.name, check.message);
+    }
+}
+
+fn print_shell_init(shell: Shell) -> GiftResult<()> {
+    let script = match shell {
+        Shell::Bash | Shell::Zsh => {
+            r#"gift() {
+  if [ "${1:-}" = "cd" ]; then
+    shift
+    local dir
+    dir="$(command gift worktree path "$@")" || return $?
+    cd "$dir" || return $?
+  else
+    command gift "$@"
+  fi
+}"#
+        }
+        Shell::Fish => {
+            r#"function gift
+    if test (count $argv) -gt 0; and test "$argv[1]" = "cd"
+        set -l dir (command gift worktree path $argv[2..-1])
+        or return $status
+        cd $dir
+    else
+        command gift $argv
+    end
+end"#
+        }
+        _ => {
+            return Err(GiftError::Other(
+                "shell init 目前只支持 bash、zsh 和 fish".into(),
+            ));
+        }
+    };
+    println!("{script}");
     Ok(())
 }
 
@@ -421,6 +574,9 @@ fn print_statuses(statuses: &[ProjectStatus]) {
     for status in statuses {
         println!("项目: {}", status.project.id);
         print_project(&status.project, "  ");
+        if let Some(error) = &status.error {
+            println!("  错误: {error}");
+        }
         println!("  工作树:");
         print_worktrees(&status.worktrees, "    ");
     }
@@ -450,14 +606,37 @@ fn print_worktrees(worktrees: &[WorktreeInfo], indent: &str) {
         if row.bare {
             flags.push_str(" [bare]");
         }
-        if row.prunable {
+        if let Some(reason) = &row.prunable_reason {
+            flags.push_str(&format!(" [prunable: {reason}]"));
+        } else if row.prunable {
             flags.push_str(" [prunable]");
         }
-        if row.locked {
+        if let Some(reason) = &row.lock_reason {
+            flags.push_str(&format!(" [locked: {reason}]"));
+        } else if row.locked {
             flags.push_str(" [locked]");
         }
-        if row.operation_in_progress {
+        if let Some(operation) = &row.operation {
+            flags.push_str(&format!(" [操作: {operation}]"));
+        } else if row.operation_in_progress {
             flags.push_str(" [合并/变基中]");
+        }
+        if let Some(upstream) = &row.upstream {
+            flags.push_str(&format!(" [upstream {upstream}]"));
+        }
+        if let (Some(ahead), Some(behind)) = (row.ahead, row.behind) {
+            flags.push_str(&format!(" [↑{ahead} ↓{behind}]"));
+        }
+        if let Some(changes) = &row.changes
+            && changes.staged + changes.unstaged + changes.untracked + changes.conflicted > 0
+        {
+            flags.push_str(&format!(
+                " [staged {} / unstaged {} / untracked {} / conflict {}]",
+                changes.staged, changes.unstaged, changes.untracked, changes.conflicted
+            ));
+        }
+        if let Some(error) = &row.status_error {
+            flags.push_str(&format!(" [状态错误: {error}]"));
         }
         println!(
             "{indent}{branch}\t{}\t{state}\t{ownership}{flags}",

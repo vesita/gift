@@ -4,15 +4,49 @@
 //! 解析只用 `--porcelain` / `-z` 这类结构化输出。
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::error::{GiftError, GiftResult};
 
+/// 这些变量会让 `git -C <repo>` 仍然指向另一个仓库或索引。
+/// gift 的每个操作都明确指定仓库，因此不能继承调用方环境里的仓库定位变量。
+const SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_OPTIONAL_LOCKS",
+];
+
+fn command(repo: &Path, args: &[&str], read_only: bool) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args(args);
+    for name in SCRUBBED_ENV {
+        command.env_remove(name);
+    }
+    if read_only {
+        // 只读查询不刷新 index，也不应在后台等待终端凭据。
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+        command.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
 pub fn run(repo: &Path, args: &[&str]) -> GiftResult<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
+    command(repo, args, false)
+        .output()
+        .map_err(|e| GiftError::io(repo, e))
+}
+
+pub fn run_readonly(repo: &Path, args: &[&str]) -> GiftResult<Output> {
+    command(repo, args, true)
         .output()
         .map_err(|e| GiftError::io(repo, e))
 }
@@ -25,20 +59,28 @@ pub fn run_ok(repo: &Path, args: &[&str]) -> GiftResult<Output> {
     Err(git_failure(repo, args, &output))
 }
 
+pub fn run_ok_readonly(repo: &Path, args: &[&str]) -> GiftResult<Output> {
+    let output = run_readonly(repo, args)?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    Err(git_failure(repo, args, &output))
+}
+
 pub fn run_ok_owned(repo: &Path, args: &[String]) -> GiftResult<Output> {
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     run_ok(repo, &borrowed)
 }
 
 pub fn text(repo: &Path, args: &[&str]) -> GiftResult<String> {
-    let output = run_ok(repo, args)?;
+    let output = run_ok_readonly(repo, args)?;
     String::from_utf8(output.stdout)
-        .map(|text| text.trim().to_string())
+        .map(|text| text.trim_end_matches(['\r', '\n']).to_string())
         .map_err(|e| GiftError::GitUtf8(e.to_string()))
 }
 
 pub fn raw_text(repo: &Path, args: &[&str]) -> GiftResult<String> {
-    let output = run_ok(repo, args)?;
+    let output = run_ok_readonly(repo, args)?;
     String::from_utf8(output.stdout).map_err(|e| GiftError::GitUtf8(e.to_string()))
 }
 
@@ -50,7 +92,7 @@ pub fn git_failure(repo: &Path, args: &[&str], output: &Output) -> GiftError {
         stderr: if stderr.is_empty() {
             format!("退出码 {}", output.status)
         } else {
-            stderr.to_owned()
+            stderr
         },
     }
 }

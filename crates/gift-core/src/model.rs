@@ -30,6 +30,7 @@ impl Ownership {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectEntry {
     /// adopted 通常是绝对路径；managed 是控制目录下的相对路径。
     pub path: PathBuf,
@@ -42,6 +43,7 @@ pub struct ProjectEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
     #[serde(default)]
@@ -68,6 +70,13 @@ impl Manifest {
                 manifest.version, MANIFEST_VERSION
             )));
         }
+        for id in manifest.projects.keys() {
+            if !valid_project_id(id) {
+                return Err(GiftError::Manifest(format!(
+                    "清单中的项目名不合法：{id}；只允许字母、数字、连字符和下划线，且不能以连字符开头"
+                )));
+            }
+        }
         Ok(manifest)
     }
 
@@ -87,8 +96,28 @@ impl Manifest {
             .map_err(|e| GiftError::io(temp.path(), e))?;
         temp.persist(path)
             .map_err(|e| GiftError::io(path, e.error))?;
+        // 目录项也要落盘，避免崩溃后清单改名丢失；失败不改变已保存的事实。
+        let _ = sync_directory(parent);
         Ok(())
     }
+}
+
+pub fn valid_project_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,13 +145,72 @@ pub struct WorktreeInfo {
     pub managed: bool,
     /// None 表示无法取得状态（例如 bare 或 prunable 工作树）。
     pub dirty: Option<bool>,
+    /// 无法取得状态时的错误信息。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
+    /// 当前分支的上游，例如 origin/main。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<ChangeSummary>,
     pub operation_in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prunable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChangeSummary {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub conflicted: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectStatus {
     pub project: ProjectSummary,
     pub worktrees: Vec<WorktreeInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoctorStatus {
+    Ok,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: DoctorStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_version: Option<String>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn has_errors(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|check| check.status == DoctorStatus::Error)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

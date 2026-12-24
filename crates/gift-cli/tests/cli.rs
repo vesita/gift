@@ -51,9 +51,14 @@ fn gift(args: &[&str]) -> assert_cmd::Command {
     command
 }
 
-fn json_stdout(args: &[&str]) -> Value {
+fn json_stdout_raw(args: &[&str]) -> Value {
     let output = gift(args).assert().success().get_output().stdout.clone();
     serde_json::from_slice(&output).expect("stdout 应是合法 JSON")
+}
+
+fn json_stdout(args: &[&str]) -> Value {
+    let raw = json_stdout_raw(args);
+    raw.get("data").cloned().unwrap_or(raw)
 }
 
 #[test]
@@ -558,4 +563,229 @@ fn self_install_rejects_non_gift_source() {
     .assert()
     .failure()
     .stderr(predicate::str::contains("不是 gift 源码"));
+}
+
+#[test]
+fn json_outputs_are_versioned() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    let raw = json_stdout_raw(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "list",
+        "--json",
+    ]);
+    assert_eq!(raw["schema_version"], 1);
+    assert_eq!(raw["data"][0]["id"], "demo");
+}
+
+#[test]
+fn doctor_reports_healthy_and_broken_projects() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    gift(&["--root", control.to_str().expect("UTF-8 路径"), "doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[ok]"));
+
+    fs::remove_dir_all(&repo).expect("删除测试仓库");
+    gift(&["--root", control.to_str().expect("UTF-8 路径"), "doctor"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("[error]"))
+        .stderr(predicate::str::contains("doctor 发现错误"));
+}
+
+#[test]
+fn worktree_path_shell_init_and_completions() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "add",
+        "demo",
+        "feature",
+    ])
+    .assert()
+    .success();
+
+    let output = gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "path",
+        "demo",
+        "feature",
+    ])
+    .assert()
+    .success()
+    .get_output()
+    .stdout
+    .clone();
+    let path = String::from_utf8(output).expect("UTF-8 路径输出");
+    assert!(path.trim().ends_with("worktrees/demo/feature"));
+
+    gift(&["shell", "init", "bash"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("gift()"));
+    gift(&["completions", "bash"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("gift"));
+}
+
+#[test]
+fn project_remove_force_and_worktree_remove_dry_run() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "add",
+        "demo",
+        "feature",
+    ])
+    .assert()
+    .success();
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "remove",
+        "demo",
+        "feature",
+        "--dry-run",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("[dry-run] 将移除工作树"));
+    assert!(control.join("worktrees/demo/feature").is_dir());
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "remove",
+        "demo",
+    ])
+    .assert()
+    .failure();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "remove",
+        "demo",
+        "--force",
+    ])
+    .assert()
+    .success();
+    assert!(control.join("worktrees/demo/feature").is_dir());
+}
+
+#[test]
+fn git_dir_environment_does_not_redirect_commands() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let other = make_repo(temp.path(), "other", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    let output = gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "status",
+        "--json",
+    ])
+    .env("GIT_DIR", other.join(".git"))
+    .assert()
+    .success()
+    .get_output()
+    .stdout
+    .clone();
+    let raw: Value = serde_json::from_slice(&output).expect("stdout 应是合法 JSON");
+    assert_eq!(raw["data"][0]["project"]["id"], "demo");
 }

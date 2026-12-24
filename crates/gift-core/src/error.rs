@@ -59,7 +59,7 @@ pub enum GiftError {
     #[error("当前目录位于工作树 {0} 内；先退出该目录再删除")]
     CwdInsideWorktree(PathBuf),
 
-    #[error("项目 {0} 还有工具管理的工作树：{1}；先删除工作树再移除项目")]
+    #[error("项目 {0} 还有工具管理的工作树：{1}；先删除工作树，或显式使用 --force 仅移除登记")]
     ProjectHasWorktrees(String, String),
 
     #[error("项目 {0} 还有链接工作树：{1}；迁移会破坏它们，先删除或移出")]

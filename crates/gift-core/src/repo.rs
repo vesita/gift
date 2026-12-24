@@ -19,7 +19,7 @@ pub fn inspect(
     requested_branch: Option<&str>,
 ) -> GiftResult<RepoInfo> {
     let path = path.canonicalize().map_err(|e| GiftError::io(path, e))?;
-    let probe = git::run(&path, &["rev-parse", "--git-dir"])?;
+    let probe = git::run_readonly(&path, &["rev-parse", "--git-dir"])?;
     if !probe.status.success() {
         return Err(GiftError::NotGitRepository(path));
     }
@@ -82,7 +82,7 @@ fn select_remote(repo: &Path, requested: Option<&str>) -> GiftResult<Option<Stri
 fn detect_default_branch(repo: &Path, remote: Option<&str>) -> GiftResult<String> {
     if let Some(remote) = remote {
         let refname = format!("refs/remotes/{remote}/HEAD");
-        let probe = git::run(repo, &["symbolic-ref", "--quiet", "--short", &refname])?;
+        let probe = git::run_readonly(repo, &["symbolic-ref", "--quiet", "--short", &refname])?;
         if probe.status.success() {
             let raw =
                 String::from_utf8(probe.stdout).map_err(|e| GiftError::GitUtf8(e.to_string()))?;
@@ -118,7 +118,7 @@ pub fn validate_branch(repo: &Path, branch: &str) -> GiftResult<()> {
     if branch.is_empty() || branch.starts_with('-') {
         return Err(GiftError::InvalidBranch(branch.to_string()));
     }
-    let probe = git::run(repo, &["check-ref-format", "--branch", branch])?;
+    let probe = git::run_readonly(repo, &["check-ref-format", "--branch", branch])?;
     if !probe.status.success() {
         return Err(GiftError::InvalidBranch(branch.to_string()));
     }
@@ -128,7 +128,7 @@ pub fn validate_branch(repo: &Path, branch: &str) -> GiftResult<()> {
 pub fn local_branch_exists(repo: &Path, branch: &str) -> GiftResult<bool> {
     let refname = format!("refs/heads/{branch}");
     Ok(
-        git::run(repo, &["show-ref", "--verify", "--quiet", &refname])?
+        git::run_readonly(repo, &["show-ref", "--verify", "--quiet", &refname])?
             .status
             .success(),
     )
@@ -140,14 +140,14 @@ pub fn remote_branch_exists(repo: &Path, remote: Option<&str>, branch: &str) -> 
     };
     let refname = format!("refs/remotes/{remote}/{branch}");
     Ok(
-        git::run(repo, &["show-ref", "--verify", "--quiet", &refname])?
+        git::run_readonly(repo, &["show-ref", "--verify", "--quiet", &refname])?
             .status
             .success(),
     )
 }
 
 pub fn current_branch(repo: &Path) -> Option<String> {
-    let output = git::run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    let output = git::run_readonly(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -159,7 +159,7 @@ pub fn current_branch(repo: &Path) -> Option<String> {
 
 pub fn has_commits(repo: &Path) -> GiftResult<bool> {
     Ok(
-        git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"])?
+        git::run_readonly(repo, &["rev-parse", "--verify", "--quiet", "HEAD"])?
             .status
             .success(),
     )

@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 
 use rustix::fs::{FlockOperation, fcntl_lock};
@@ -12,8 +11,9 @@ use rustix::fs::{FlockOperation, fcntl_lock};
 use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
-    InitResult, MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry, ProjectOptions,
-    ProjectStatus, ProjectSummary, STATE_DIR, WorktreeAddOptions, WorktreeInfo,
+    ChangeSummary, DoctorCheck, DoctorReport, DoctorStatus, InitResult, MANIFEST_NAME, Manifest,
+    MigrateResult, Ownership, ProjectEntry, ProjectOptions, ProjectStatus, ProjectSummary,
+    STATE_DIR, WorktreeAddOptions, WorktreeInfo, valid_project_id,
 };
 use crate::repo;
 
@@ -121,6 +121,7 @@ impl Controller {
     }
 
     fn lock_project(&self, id: &str) -> GiftResult<LockGuard> {
+        validate_project_id(id)?;
         self.lock_file(&format!("project-{id}.lock"))
     }
 
@@ -177,7 +178,7 @@ impl Controller {
     }
 
     pub fn projects(&self) -> GiftResult<Vec<Project>> {
-        self.manifest
+        self.reload_manifest()?
             .projects
             .iter()
             .map(|(id, entry)| project_from_entry(&self.root, id, entry))
@@ -185,8 +186,8 @@ impl Controller {
     }
 
     pub fn project(&self, id: &str) -> GiftResult<Project> {
-        let entry = self
-            .manifest
+        let manifest = self.reload_manifest()?;
+        let entry = manifest
             .projects
             .get(id)
             .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
@@ -224,6 +225,9 @@ impl Controller {
     }
 
     /// 把远端或本地 URL clone 到控制目录的 `projects/<id>`；不递归初始化子模块。
+    ///
+    /// 先 clone 到控制目录内的临时目录，校验成功后再原子移动到最终路径。
+    /// 这样失败不会留下半成品，也不会误删调用前已经存在的目标目录。
     pub fn clone_project(&mut self, url: &str, options: ProjectOptions) -> GiftResult<Project> {
         let _lock = self.lock_root()?;
         let mut manifest = self.reload_manifest()?;
@@ -238,17 +242,24 @@ impl Controller {
         if destination.exists() {
             return Err(GiftError::DestinationExists(destination));
         }
-        let output = Command::new("git")
-            .arg("clone")
-            .arg(url)
-            .arg(&destination)
-            .output()
-            .map_err(|e| GiftError::io(&self.root, e))?;
+
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{id}-clone-"))
+            .tempdir_in(&projects_dir)
+            .map_err(|e| GiftError::io(&projects_dir, e))?;
+        let clone_path = temp.path().join("repo");
+        let clone_path_text = clone_path.to_str().ok_or_else(|| {
+            GiftError::Other(format!("克隆临时路径不是 UTF-8：{}", clone_path.display()))
+        })?;
+        let output = git::run(&self.root, &["clone", "--", url, clone_path_text])?;
         if !output.status.success() {
-            let _ = fs::remove_dir_all(&destination);
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let redacted = redact_url(url);
+            let stderr = String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_string()
+                .replace(url, &redacted);
             return Err(GiftError::Git {
-                command: format!("git clone {url} {}", destination.display()),
+                command: format!("git clone -- {redacted} {}", clone_path.display()),
                 stderr: if stderr.is_empty() {
                     format!("退出码 {}", output.status)
                 } else {
@@ -257,10 +268,15 @@ impl Controller {
             });
         }
         let info = repo::inspect(
-            &destination,
+            &clone_path,
             options.remote.as_deref(),
             options.default_branch.as_deref(),
         )?;
+        if destination.exists() {
+            return Err(GiftError::DestinationExists(destination));
+        }
+        fs::rename(&clone_path, &destination).map_err(|e| GiftError::io(&destination, e))?;
+
         let entry = ProjectEntry {
             path: PathBuf::from(PROJECTS_DIR).join(&id),
             ownership: Ownership::Managed,
@@ -269,7 +285,15 @@ impl Controller {
             worktree_root: Some(default_worktree_root(&id)),
         };
         manifest.projects.insert(id.clone(), entry);
-        manifest.save(&self.manifest_path())?;
+        if let Err(error) = manifest.save(&self.manifest_path()) {
+            return Err(match fs::remove_dir_all(&destination) {
+                Ok(()) => error,
+                Err(rollback_error) => GiftError::Other(format!(
+                    "克隆成功但写入清单失败：{error}；清理 {} 也失败：{rollback_error}",
+                    destination.display()
+                )),
+            });
+        }
         self.manifest = manifest;
         let project = self.project(&id);
         drop(_lock);
@@ -278,7 +302,13 @@ impl Controller {
 
     /// 只移除登记；不删除仓库、不删除分支，也不自动清理工作树。
     pub fn remove_project(&mut self, id: &str) -> GiftResult<()> {
+        self.remove_project_force(id, false)
+    }
+
+    /// 移除登记；`force` 时即使仓库不可读或仍有工作树也继续，不删除任何数据。
+    pub fn remove_project_force(&mut self, id: &str, force: bool) -> GiftResult<()> {
         let _lock = self.lock_root()?;
+        let _project_lock = self.lock_project(id)?;
         let mut manifest = self.reload_manifest()?;
         let entry = manifest
             .projects
@@ -286,13 +316,20 @@ impl Controller {
             .cloned()
             .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
         let project = project_from_entry(&self.root, id, &entry)?;
-        let managed: Vec<String> = self
-            .worktrees_for(&project)?
-            .into_iter()
-            .filter(|row| row.managed)
-            .map(|row| row.path.display().to_string())
-            .collect();
-        if !managed.is_empty() {
+        let managed = match self.worktree_topology(&project) {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| row.managed)
+                .map(|row| row.path.display().to_string())
+                .collect::<Vec<_>>(),
+            Err(_error) if force => Vec::new(),
+            Err(error) => {
+                return Err(GiftError::Other(format!(
+                    "项目 {id} 的仓库不可读：{error}；用 `gift project remove {id} --force` 仅移除登记"
+                )));
+            }
+        };
+        if !managed.is_empty() && !force {
             return Err(GiftError::ProjectHasWorktrees(
                 id.to_string(),
                 managed.join("、"),
@@ -370,7 +407,7 @@ impl Controller {
         if is_submodule_checkout(&source)? {
             return Err(GiftError::CannotMigrateSubmodule(source));
         }
-        let worktrees = self.worktrees_for(&project)?;
+        let worktrees = self.worktree_topology(&project)?;
         let linked: Vec<String> = worktrees
             .iter()
             .filter(|row| !path_eq(&row.path, &source))
@@ -382,11 +419,11 @@ impl Controller {
                 linked.join("、"),
             ));
         }
-        if operation_in_progress(&source) {
+        if operation_state(&source).is_some() {
             return Err(GiftError::WorktreeOperationInProgress(source));
         }
         let bare = git::text(&source, &["rev-parse", "--is-bare-repository"])? == "true";
-        if !bare && !force && worktree_dirty(&source)? {
+        if !bare && !force && worktree_status(&source)?.dirty {
             return Err(GiftError::WorktreeDirty(source));
         }
         let warnings = migration_warnings(&source);
@@ -415,7 +452,7 @@ impl Controller {
                 GiftError::io(&source, e)
             }
         })?;
-        let check = git::run(&destination, &["rev-parse", "--git-dir"]);
+        let check = git::run_readonly(&destination, &["rev-parse", "--git-dir"]);
         let readable = matches!(check, Ok(ref output) if output.status.success());
         if !readable {
             let _ = fs::rename(&destination, &source);
@@ -458,16 +495,153 @@ impl Controller {
             Some(id) => vec![self.project(id)?],
             None => self.projects()?,
         };
-        projects
+        Ok(projects
             .into_iter()
             .map(|project| {
-                let worktrees = self.worktrees_for(&project)?;
-                Ok(ProjectStatus {
-                    project: project.summary(),
-                    worktrees,
-                })
+                let summary = project.summary();
+                match self.worktrees_for(&project) {
+                    Ok(worktrees) => ProjectStatus {
+                        project: summary,
+                        worktrees,
+                        error: None,
+                    },
+                    Err(error) => ProjectStatus {
+                        project: summary,
+                        worktrees: Vec::new(),
+                        error: Some(error.to_string()),
+                    },
+                }
             })
-            .collect()
+            .collect())
+    }
+
+    /// 只读诊断：检查控制目录、清单、项目仓库、工作树和锁文件。
+    pub fn doctor(&self) -> DoctorReport {
+        let mut checks = Vec::new();
+        let git_version = git::text(&self.root, &["--version"]).ok();
+        checks.push(DoctorCheck {
+            name: "Git".into(),
+            status: if git_version.is_some() {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Error
+            },
+            message: git_version
+                .clone()
+                .unwrap_or_else(|| "无法执行 git --version".into()),
+        });
+        checks.push(DoctorCheck {
+            name: "清单".into(),
+            status: if self.manifest_path().is_file() {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Error
+            },
+            message: format!(
+                "{}；{} 个已登记项目",
+                self.manifest_path().display(),
+                self.manifest.projects.len()
+            ),
+        });
+        let required_dirs = [
+            STATE_DIR,
+            ".gift/logs",
+            ".gift/locks",
+            PROJECTS_DIR,
+            WORKTREES_DIR,
+        ];
+        let missing: Vec<&str> = required_dirs
+            .iter()
+            .filter(|name| !self.root.join(name).is_dir())
+            .copied()
+            .collect();
+        checks.push(DoctorCheck {
+            name: "控制目录".into(),
+            status: if missing.is_empty() {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Warning
+            },
+            message: if missing.is_empty() {
+                format!("{} 结构完整", self.root.display())
+            } else {
+                format!("缺少目录：{}", missing.join("、"))
+            },
+        });
+
+        for (id, entry) in &self.manifest.projects {
+            let project = match project_from_entry(&self.root, id, entry) {
+                Ok(project) => project,
+                Err(error) => {
+                    checks.push(DoctorCheck {
+                        name: format!("项目 {id}"),
+                        status: DoctorStatus::Error,
+                        message: format!("清单条目无法解析：{error}"),
+                    });
+                    continue;
+                }
+            };
+            let repo_ok = git::run_readonly(&project.path, &["rev-parse", "--git-dir"])
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !repo_ok {
+                checks.push(DoctorCheck {
+                    name: format!("项目 {id}"),
+                    status: DoctorStatus::Error,
+                    message: format!("仓库不可读：{}", project.path.display()),
+                });
+                continue;
+            }
+            match self.worktrees_for(&project) {
+                Ok(rows) => {
+                    let managed = rows.iter().filter(|row| row.managed).count();
+                    let dirty = rows.iter().filter(|row| row.dirty == Some(true)).count();
+                    let operations = rows.iter().filter(|row| row.operation_in_progress).count();
+                    let prunable = rows.iter().filter(|row| row.prunable).count();
+                    let status_errors =
+                        rows.iter().filter(|row| row.status_error.is_some()).count();
+                    let status = if dirty + operations + prunable + status_errors == 0 {
+                        DoctorStatus::Ok
+                    } else {
+                        DoctorStatus::Warning
+                    };
+                    checks.push(DoctorCheck {
+                        name: format!("项目 {id}"),
+                        status,
+                        message: format!(
+                            "{}；{managed} 个工具管理工作树，{dirty} 个有改动，{operations} 个进行中操作，{prunable} 个 prunable，{status_errors} 个状态读取失败",
+                            project.path.display()
+                        ),
+                    });
+                }
+                Err(error) => checks.push(DoctorCheck {
+                    name: format!("项目 {id}"),
+                    status: DoctorStatus::Error,
+                    message: format!("无法读取工作树：{error}"),
+                }),
+            }
+        }
+
+        let locks_dir = self.root.join(STATE_DIR).join(LOCKS_DIR);
+        let lock_count = fs::read_dir(&locks_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+                    .count()
+            })
+            .unwrap_or(0);
+        checks.push(DoctorCheck {
+            name: "锁".into(),
+            status: DoctorStatus::Ok,
+            message: format!("{lock_count} 个锁文件（文件存在不代表正在占用）"),
+        });
+
+        DoctorReport {
+            root: self.root.clone(),
+            git_version,
+            checks,
+        }
     }
 
     pub fn list_worktrees(&self, id: &str) -> GiftResult<Vec<WorktreeInfo>> {
@@ -475,18 +649,119 @@ impl Controller {
         self.worktrees_for(&project)
     }
 
+    /// 返回项目内指定分支工作树的路径；只读拓扑，不运行状态探测。
+    pub fn worktree_path(&self, id: &str, branch: &str) -> GiftResult<PathBuf> {
+        let project = self.project(id)?;
+        self.worktree_topology(&project)?
+            .into_iter()
+            .find(|row| row.branch.as_deref() == Some(branch))
+            .map(|row| row.path)
+            .ok_or_else(|| GiftError::WorktreeNotFound(id.to_string(), branch.to_string()))
+    }
+
+    /// 清理项目里已不存在的工具管理工作树元数据；只处理工具管理范围。
+    pub fn prune_worktrees(&self, id: &str, dry_run: bool) -> GiftResult<Vec<String>> {
+        let _lock = self.lock_project(id)?;
+        let project = self.project(id)?;
+        let prunable: Vec<WorktreeInfo> = self
+            .worktree_topology(&project)?
+            .into_iter()
+            .filter(|row| row.prunable)
+            .collect();
+        if !dry_run && prunable.iter().any(|row| !row.managed) {
+            return Err(GiftError::Other(
+                "项目里有非工具管理的 prunable 工作树；请用 `git worktree prune` 显式处理"
+                    .to_string(),
+            ));
+        }
+        let mut args: Vec<String> = vec![
+            "worktree".to_string(),
+            "prune".to_string(),
+            "--verbose".to_string(),
+        ];
+        if dry_run {
+            args.push("--dry-run".to_string());
+        }
+        let output = git::run_ok_owned(&project.path, &args)?;
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        lines.extend(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_string),
+        );
+        Ok(lines)
+    }
+
     fn worktrees_for(&self, project: &Project) -> GiftResult<Vec<WorktreeInfo>> {
+        let mut worktrees = self.worktree_topology(project)?;
+        let targets: Vec<(usize, PathBuf)> = worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.bare && row.path.exists())
+            .map(|(index, row)| (index, row.path.clone()))
+            .collect();
+        let results = parallel_map(&targets, |(_, path)| {
+            (worktree_status(path), operation_state(path))
+        });
+        for ((index, _), (status, operation)) in targets.into_iter().zip(results) {
+            let row = &mut worktrees[index];
+            match status {
+                Ok(status) => {
+                    row.dirty = Some(status.dirty);
+                    row.upstream = status.upstream;
+                    row.ahead = status.ahead;
+                    row.behind = status.behind;
+                    row.changes = Some(status.changes);
+                    row.status_error = None;
+                }
+                Err(error) => {
+                    row.dirty = None;
+                    row.status_error = Some(error.to_string());
+                }
+            }
+            row.operation = operation.map(str::to_string);
+            row.operation_in_progress = row.operation.is_some();
+        }
+        Ok(worktrees)
+    }
+
+    /// 只读取工作树拓扑，不运行 `git status` 或检查操作状态。
+    fn worktree_topology(&self, project: &Project) -> GiftResult<Vec<WorktreeInfo>> {
         let raw = git::raw_text(&project.path, &["worktree", "list", "--porcelain", "-z"])?;
         let mut worktrees = parse_worktrees(&raw);
         for row in &mut worktrees {
             row.primary = path_eq(&row.path, &project.path);
-            row.managed = is_within(&project.worktree_root, &row.path);
-            if !row.bare && row.path.exists() {
-                row.dirty = worktree_dirty(&row.path).ok();
-                row.operation_in_progress = operation_in_progress(&row.path);
-            }
+            row.managed = !row.primary && !row.bare && is_within(&project.worktree_root, &row.path);
         }
         Ok(worktrees)
+    }
+
+    fn enrich_worktree(row: &mut WorktreeInfo) {
+        if row.bare || !row.path.exists() {
+            return;
+        }
+        match worktree_status(&row.path) {
+            Ok(status) => {
+                row.dirty = Some(status.dirty);
+                row.upstream = status.upstream;
+                row.ahead = status.ahead;
+                row.behind = status.behind;
+                row.changes = Some(status.changes);
+                row.status_error = None;
+            }
+            Err(error) => {
+                row.dirty = None;
+                row.status_error = Some(error.to_string());
+            }
+        }
+        let operation = operation_state(&row.path);
+        row.operation = operation.map(str::to_string);
+        row.operation_in_progress = row.operation.is_some();
     }
 
     /// 为已有分支或显式 `--new` 创建的工作树；默认只创建到项目 worktree_root 下。
@@ -524,7 +799,7 @@ impl Controller {
             }
         }
 
-        let worktrees = self.worktrees_for(&project)?;
+        let worktrees = self.worktree_topology(&project)?;
         if let Some(row) = worktrees
             .iter()
             .find(|row| row.branch.as_deref() == Some(branch))
@@ -564,26 +839,66 @@ impl Controller {
         }
         git::run_ok_owned(&project.path, &args)?;
 
-        let after = self.worktrees_for(&project)?;
+        let after = self.worktree_topology(&project)?;
         let result = after
             .into_iter()
             .find(|row| path_eq(&row.path, &destination) || row.branch.as_deref() == Some(branch))
             .ok_or_else(|| {
                 GiftError::Other(format!("Git 未报告预期的工作树：{}", destination.display()))
+            })
+            .map(|mut row| {
+                Self::enrich_worktree(&mut row);
+                row
             });
         drop(_lock);
         result
     }
 
+    /// 检查工作树是否可删除，但不执行删除；供 `--dry-run` 使用。
+    pub fn worktree_remove_check(
+        &self,
+        id: &str,
+        branch: &str,
+        force: bool,
+    ) -> GiftResult<WorktreeInfo> {
+        let _lock = self.lock_project(id)?;
+        self.removable_worktree(id, branch, force)
+            .map(|(_, target)| target)
+    }
+
     /// 只删除项目 worktree_root 下、干净且不在合并/变基中的工作树；分支保留。
     pub fn worktree_remove(&self, id: &str, branch: &str, force: bool) -> GiftResult<WorktreeInfo> {
         let _lock = self.lock_project(id)?;
+        let (project, target) = self.removable_worktree(id, branch, force)?;
+        let path = target
+            .path
+            .to_str()
+            .ok_or_else(|| {
+                GiftError::Other(format!("工作树路径不是 UTF-8：{}", target.path.display()))
+            })?
+            .to_string();
+        let mut args: Vec<String> = vec!["worktree".to_string(), "remove".to_string()];
+        if force {
+            args.push("--force".to_string());
+        }
+        args.push(path);
+        git::run_ok_owned(&project.path, &args)?;
+        Ok(target)
+    }
+
+    fn removable_worktree(
+        &self,
+        id: &str,
+        branch: &str,
+        force: bool,
+    ) -> GiftResult<(Project, WorktreeInfo)> {
         let project = self.project(id)?;
-        let target = self
-            .worktrees_for(&project)?
+        let mut target = self
+            .worktree_topology(&project)?
             .into_iter()
             .find(|row| row.branch.as_deref() == Some(branch))
             .ok_or_else(|| GiftError::WorktreeNotFound(id.to_string(), branch.to_string()))?;
+        Self::enrich_worktree(&mut target);
         if !target.managed {
             return Err(GiftError::WorktreeNotManaged(target.path));
         }
@@ -605,21 +920,7 @@ impl Controller {
             }
             _ => {}
         }
-        let path = target
-            .path
-            .to_str()
-            .ok_or_else(|| {
-                GiftError::Other(format!("工作树路径不是 UTF-8：{}", target.path.display()))
-            })?
-            .to_string();
-        let mut args: Vec<String> = vec!["worktree".to_string(), "remove".to_string()];
-        if force {
-            args.push("--force".to_string());
-        }
-        args.push(path);
-        git::run_ok_owned(&project.path, &args)?;
-        drop(_lock);
-        Ok(target)
+        Ok((project, target))
     }
 }
 
@@ -671,7 +972,7 @@ fn release_lock(path: &Path) {
 }
 
 fn is_submodule_checkout(repo: &Path) -> GiftResult<bool> {
-    let output = git::run(repo, &["rev-parse", "--show-superproject-working-tree"])?;
+    let output = git::run_readonly(repo, &["rev-parse", "--show-superproject-working-tree"])?;
     if !output.status.success() {
         return Ok(false);
     }
@@ -689,7 +990,7 @@ fn migration_warnings(repo: &Path) -> Vec<String> {
             ));
         }
     }
-    if let Ok(output) = git::run(repo, &["config", "--get", "core.worktree"])
+    if let Ok(output) = git::run_readonly(repo, &["config", "--get", "core.worktree"])
         && output.status.success()
         && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
     {
@@ -755,12 +1056,7 @@ fn ensure_project_location(control_root: &Path, repo_root: &Path) -> GiftResult<
 }
 
 fn validate_project_id(id: &str) -> GiftResult<String> {
-    let valid = !id.is_empty()
-        && !id.starts_with('-')
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-    if valid {
+    if valid_project_id(id) {
         Ok(id.to_string())
     } else {
         Err(GiftError::InvalidProjectId(id.to_string()))
@@ -846,6 +1142,8 @@ fn parse_worktree_record(fields: &[&str]) -> Option<WorktreeInfo> {
     let mut bare = false;
     let mut locked = false;
     let mut prunable = false;
+    let mut lock_reason = None;
+    let mut prunable_reason = None;
     for field in fields {
         if let Some(value) = field.strip_prefix("worktree ") {
             path = Some(PathBuf::from(value));
@@ -862,10 +1160,16 @@ fn parse_worktree_record(fields: &[&str]) -> Option<WorktreeInfo> {
             detached = true;
         } else if *field == "bare" {
             bare = true;
-        } else if field.starts_with("locked") {
+        } else if *field == "locked" {
             locked = true;
-        } else if field.starts_with("prunable") {
+        } else if let Some(value) = field.strip_prefix("locked ") {
+            locked = true;
+            lock_reason = Some(value.to_string());
+        } else if *field == "prunable" {
             prunable = true;
+        } else if let Some(value) = field.strip_prefix("prunable ") {
+            prunable = true;
+            prunable_reason = Some(value.to_string());
         }
     }
     path.map(|path| WorktreeInfo {
@@ -879,33 +1183,164 @@ fn parse_worktree_record(fields: &[&str]) -> Option<WorktreeInfo> {
         primary: false,
         managed: false,
         dirty: None,
+        status_error: None,
+        upstream: None,
+        ahead: None,
+        behind: None,
+        changes: None,
         operation_in_progress: false,
+        operation: None,
+        lock_reason,
+        prunable_reason,
     })
 }
 
-fn worktree_dirty(repo: &Path) -> GiftResult<bool> {
-    let output = git::run_ok(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
-    let text = String::from_utf8(output.stdout).map_err(|e| GiftError::GitUtf8(e.to_string()))?;
-    Ok(text
-        .split('\0')
-        .any(|field| !field.is_empty() && !field.starts_with('#')))
+struct WorktreeStatus {
+    dirty: bool,
+    changes: ChangeSummary,
+    upstream: Option<String>,
+    ahead: Option<usize>,
+    behind: Option<usize>,
 }
 
-fn operation_in_progress(repo: &Path) -> bool {
-    let Ok(git_dir) = git::text(repo, &["rev-parse", "--absolute-git-dir"]) else {
-        return false;
-    };
+fn worktree_status(repo: &Path) -> GiftResult<WorktreeStatus> {
+    let output = git::run_ok_readonly(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    let text = String::from_utf8(output.stdout).map_err(|e| GiftError::GitUtf8(e.to_string()))?;
+    Ok(parse_status(&text))
+}
+
+fn parse_status(text: &str) -> WorktreeStatus {
+    let mut changes = ChangeSummary::default();
+    let mut upstream = None;
+    let mut ahead = None;
+    let mut behind = None;
+    let mut dirty = false;
+    let mut fields = text.split('\0');
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        if let Some(rest) = field.strip_prefix("# branch.upstream ") {
+            upstream = Some(rest.to_string());
+            continue;
+        }
+        if let Some(rest) = field.strip_prefix("# branch.ab ") {
+            for token in rest.split_whitespace() {
+                if let Some(value) = token.strip_prefix('+') {
+                    ahead = value.parse().ok();
+                } else if let Some(value) = token.strip_prefix('-') {
+                    behind = value.parse().ok();
+                }
+            }
+            continue;
+        }
+        if field.starts_with('#') {
+            continue;
+        }
+        if field.starts_with('?') {
+            changes.untracked += 1;
+            dirty = true;
+        } else if field.starts_with("1 ") || field.starts_with("2 ") {
+            let xy = field.split_whitespace().nth(1).unwrap_or("..");
+            let mut chars = xy.chars();
+            let staged = chars.next().unwrap_or('.');
+            let unstaged = chars.next().unwrap_or('.');
+            if staged != '.' {
+                changes.staged += 1;
+                dirty = true;
+            }
+            if unstaged != '.' {
+                changes.unstaged += 1;
+                dirty = true;
+            }
+            if field.starts_with("2 ") {
+                // -z 模式下重命名/复制记录后紧跟原始路径，不能把它当成下一条记录。
+                fields.next();
+            }
+        } else if field.starts_with("u ") {
+            changes.conflicted += 1;
+            dirty = true;
+        } else if field.starts_with('!') {
+            // 忽略的文件不影响 dirty 判断。
+        } else {
+            dirty = true;
+        }
+    }
+    WorktreeStatus {
+        dirty,
+        changes,
+        upstream,
+        ahead,
+        behind,
+    }
+}
+
+fn operation_state(repo: &Path) -> Option<&'static str> {
+    let git_dir = git::text(repo, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let git_dir = PathBuf::from(git_dir);
     // REBASE_HEAD 可能在 rebase 结束后残留；真正进行中的 rebase 一定带 rebase-merge 或 rebase-apply。
     [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "BISECT_LOG",
-        "rebase-merge",
-        "rebase-apply",
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("sequencer", "sequencer"),
     ]
     .iter()
-    .any(|name| git_dir.join(name).exists())
+    .find_map(|(name, kind)| git_dir.join(name).exists().then_some(*kind))
+}
+
+fn redact_url(url: &str) -> String {
+    let mut redacted = url.to_string();
+    if let Some(scheme_end) = redacted.find("://") {
+        let authority_start = scheme_end + 3;
+        if let Some(offset) = redacted[authority_start..].find('@') {
+            let at = authority_start + offset;
+            if !redacted[authority_start..at].contains('/') {
+                redacted.replace_range(authority_start..at, "***");
+            }
+        }
+    } else if let Some(at) = redacted.find('@') {
+        let prefix = &redacted[..at];
+        if !prefix.contains('/') && !prefix.contains(':') {
+            redacted.replace_range(..at, "***");
+        }
+    }
+    if let Some(query) = redacted.find('?') {
+        redacted.truncate(query);
+        redacted.push_str("?***");
+    }
+    redacted
+}
+
+fn parallel_map<T, R, F>(items: &[T], function: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(workers);
+    let function = &function;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(function).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("状态探测线程不应 panic"))
+            .collect()
+    })
 }
 
 fn is_within(root: &Path, path: &Path) -> bool {
@@ -918,4 +1353,57 @@ fn path_eq(left: &Path, right: &Path) -> bool {
     let left = left.canonicalize().unwrap_or_else(|_| left.to_path_buf());
     let right = right.canonicalize().unwrap_or_else(|_| right.to_path_buf());
     left == right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_status, redact_url};
+
+    #[test]
+    fn parse_status_reads_upstream_and_change_counts() {
+        let text = concat!(
+            "# branch.oid abc\0",
+            "# branch.head feature\0",
+            "# branch.upstream origin/feature\0",
+            "# branch.ab +2 -3\0",
+            "1 M. N... 100644 100644 100644 abc abc README.md\0",
+            "? new.txt\0",
+            "u UU N... 100644 100644 100644 100644 abc abc abc conflict.txt\0",
+        );
+        let status = parse_status(text);
+        assert!(status.dirty);
+        assert_eq!(status.upstream.as_deref(), Some("origin/feature"));
+        assert_eq!(status.ahead, Some(2));
+        assert_eq!(status.behind, Some(3));
+        assert_eq!(status.changes.staged, 1);
+        assert_eq!(status.changes.unstaged, 0);
+        assert_eq!(status.changes.untracked, 1);
+        assert_eq!(status.changes.conflicted, 1);
+    }
+
+    #[test]
+    fn parse_status_skips_rename_original_path() {
+        let text = concat!(
+            "2 R. N... 100644 100644 100644 abc abc R100 new.txt\0",
+            "old.txt\0",
+            "? untracked.txt\0",
+        );
+        let status = parse_status(text);
+        assert_eq!(status.changes.staged, 1);
+        assert_eq!(status.changes.untracked, 1);
+        assert_eq!(status.changes.unstaged, 0);
+    }
+
+    #[test]
+    fn redact_url_hides_userinfo_and_query() {
+        assert_eq!(
+            redact_url("https://user:x@example.test/owner/repo.git?q=1"),
+            "https://***@example.test/owner/repo.git?***"
+        );
+        assert_eq!(
+            redact_url("git@example.test:owner/repo.git"),
+            "***@example.test:owner/repo.git"
+        );
+        assert_eq!(redact_url("/tmp/local/repo"), "/tmp/local/repo");
+    }
 }
