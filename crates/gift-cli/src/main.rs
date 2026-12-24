@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use gift_core::{
-    Controller, GiftError, GiftResult, ProjectOptions, ProjectStatus, ProjectSummary,
-    WorktreeAddOptions, WorktreeInfo, find_root,
+    Controller, GiftError, GiftResult, MigrateResult, Ownership, ProjectOptions, ProjectStatus,
+    ProjectSummary, WorktreeAddOptions, WorktreeInfo, find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -19,7 +19,7 @@ use gift_core::{
                   不删除分支、不自动清理工作树，也不执行项目脚本。"
 )]
 struct Cli {
-    /// 控制目录；默认从当前目录向上查找 gift.toml
+    /// 控制目录；默认从当前目录向上查找 .gift/projects.toml
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
@@ -72,6 +72,20 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
+        /// 登记后立即把仓库迁移到 projects/<项目>（要求干净且没有链接工作树）
+        #[arg(long = "move")]
+        move_repo: bool,
+    },
+
+    /// 把已登记仓库移动到 projects/<项目> 并改为 managed
+    Migrate {
+        id: String,
+        /// 允许迁移有未提交改动的主工作树
+        #[arg(long)]
+        force: bool,
+        /// 只检查并显示计划，不移动仓库、不写清单
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// clone 到控制目录并登记（不递归初始化子模块）
@@ -157,6 +171,10 @@ fn run(cli: Cli) -> GiftResult<()> {
             let result = Controller::init(&root)?;
             println!("已初始化控制目录: {}", result.root.display());
             println!("清单: {}", result.manifest_path.display());
+            println!("下一步:");
+            println!("  gift project add <仓库路径> --name <项目>");
+            println!("  gift project clone <URL> --name <项目>");
+            println!("  gift-tui --root {}", result.root.display());
             Ok(())
         }
         Commands::Project { command } => {
@@ -168,6 +186,7 @@ fn run(cli: Cli) -> GiftResult<()> {
                     name,
                     remote,
                     default_branch,
+                    move_repo,
                 } => {
                     let project = controller.add_project(
                         &path,
@@ -177,8 +196,30 @@ fn run(cli: Cli) -> GiftResult<()> {
                             default_branch,
                         },
                     )?;
-                    println!("已登记项目: {}", project.id);
-                    print_project(&project.summary(), "");
+                    if move_repo {
+                        match controller.migrate_project(&project.id, false, false) {
+                            Ok(result) => {
+                                println!("已登记项目: {}", project.id);
+                                print_migration(&result);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "提示: 项目已登记为 adopted，迁移未完成；修复后执行 `gift project migrate {}`",
+                                    project.id
+                                );
+                                Err(error)
+                            }
+                        }
+                    } else {
+                        println!("已登记项目: {}", project.id);
+                        print_project(&project.summary(), "");
+                        Ok(())
+                    }
+                }
+                ProjectCmd::Migrate { id, force, dry_run } => {
+                    let result = controller.migrate_project(&id, force, dry_run)?;
+                    print_migration(&result);
                     Ok(())
                 }
                 ProjectCmd::Clone {
@@ -332,6 +373,38 @@ fn print_project(project: &ProjectSummary, indent: &str) {
     );
     println!("{indent}路径: {}", project.path.display());
     println!("{indent}工作树根: {}", project.worktree_root.display());
+}
+
+fn print_migration(result: &MigrateResult) {
+    for warning in &result.warnings {
+        eprintln!("提示: {warning}");
+    }
+    if result.dry_run {
+        if result.moved {
+            println!(
+                "[dry-run] 将迁移项目: {} -> {}",
+                result.source.display(),
+                result.destination.display()
+            );
+        } else if result.ownership_before == Ownership::Adopted {
+            println!("[dry-run] 将更新项目所有权: {} -> managed", result.id);
+        } else {
+            println!(
+                "[dry-run] 项目已是 managed: {}",
+                result.destination.display()
+            );
+        }
+    } else if result.moved {
+        println!(
+            "已迁移项目: {} -> {}",
+            result.source.display(),
+            result.destination.display()
+        );
+    } else if result.ownership_before == Ownership::Adopted {
+        println!("已更新项目所有权: {} -> managed", result.id);
+    } else {
+        println!("项目已是 managed: {}", result.destination.display());
+    }
 }
 
 fn print_statuses(statuses: &[ProjectStatus]) {

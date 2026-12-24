@@ -20,7 +20,7 @@ use ratatui::{DefaultTerminal, Frame};
 #[derive(Debug, Parser)]
 #[command(name = "gift-tui", version, about = "gift 项目与工作树终端界面")]
 struct Args {
-    /// 控制目录；默认从当前目录向上查找 gift.toml
+    /// 控制目录；默认从当前目录向上查找 .gift/projects.toml
     #[arg(long, value_name = "DIR")]
     root: Option<PathBuf>,
 }

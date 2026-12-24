@@ -55,7 +55,19 @@ fn init_creates_manifest_and_directories() {
     let root = temp.path().join("control");
     let result = Controller::init(&root).expect("应能初始化");
     assert!(result.manifest_path.is_file());
-    for name in ["projects", "worktrees", "logs", "locks"] {
+    assert_eq!(
+        result.manifest_path,
+        root.canonicalize()
+            .expect("根路径")
+            .join(".gift/projects.toml")
+    );
+    for name in [
+        ".gift",
+        ".gift/logs",
+        ".gift/locks",
+        "projects",
+        "worktrees",
+    ] {
         assert!(root.join(name).is_dir(), "{name} 应存在");
     }
     assert!(Controller::open(&root).is_ok());
@@ -183,6 +195,36 @@ fn worktree_add_new_branch_starts_from_default_branch() {
         git(&repo, &["rev-parse", "feat/new"]),
         git(&repo, &["rev-parse", "trunk"])
     );
+}
+
+#[test]
+fn nested_branch_names_use_a_flat_non_colliding_directory() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "foo/bar"]);
+    git(&repo, &["branch", "foo-bar"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let first = control
+        .worktree_add("product", "foo/bar", &WorktreeAddOptions::default())
+        .expect("创建 foo/bar 工作树");
+    let second = control
+        .worktree_add("product", "foo-bar", &WorktreeAddOptions::default())
+        .expect("创建 foo-bar 工作树");
+
+    assert_eq!(
+        first.path.file_name().and_then(|name| name.to_str()),
+        Some("foo~bar")
+    );
+    assert_eq!(
+        second.path.file_name().and_then(|name| name.to_str()),
+        Some("foo-bar")
+    );
+    assert_ne!(first.path, second.path);
+    assert!(first.path.exists() && second.path.exists());
 }
 
 #[test]
@@ -410,4 +452,214 @@ fn status_reports_dirty_worktrees() {
         .find(|row| row.branch.as_deref() == Some("feature"))
         .expect("应包含 feature");
     assert_eq!(feature.dirty, Some(true));
+}
+
+#[test]
+fn migrate_moves_repo_into_projects_and_marks_managed() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("应能迁移仓库");
+
+    assert!(result.moved);
+    assert_eq!(result.ownership_before, Ownership::Adopted);
+    assert_eq!(result.destination, control.root().join("projects/product"));
+    assert!(!repo.exists());
+    assert!(result.destination.join(".git").exists());
+    let project = control.project("product").expect("迁移后的项目");
+    assert_eq!(project.ownership, Ownership::Managed);
+    assert_eq!(project.path, result.destination);
+
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("迁移后仍能创建工作树");
+    assert!(
+        added
+            .path
+            .starts_with(control.root().join("worktrees/product"))
+    );
+}
+
+#[test]
+fn migrate_refuses_linked_worktree() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let manual = temp.path().join("manual-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "feature",
+        ],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let error = control
+        .migrate_project("product", false, false)
+        .expect_err("有链接工作树时不应迁移");
+    assert!(matches!(error, GiftError::ProjectHasLinkedWorktrees(_, _)));
+    assert!(repo.exists());
+    assert_eq!(
+        control.project("product").expect("项目仍在").ownership,
+        Ownership::Adopted
+    );
+}
+
+#[test]
+fn migrate_refuses_dirty_without_force_and_force_moves() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    write(&repo.join("README.md"), "dirty\n");
+
+    let error = control
+        .migrate_project("product", false, false)
+        .expect_err("脏仓库默认不迁移");
+    assert!(matches!(error, GiftError::WorktreeDirty(_)));
+    assert!(repo.exists());
+
+    control
+        .migrate_project("product", true, false)
+        .expect("显式 --force 应能迁移");
+    assert!(!repo.exists());
+    assert_eq!(
+        control.project("product").expect("项目").ownership,
+        Ownership::Managed
+    );
+}
+
+#[test]
+fn migrate_refuses_submodule_checkout() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let super_repo = make_repo(temp.path(), "super", "main");
+    git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            upstream.to_str().expect("UTF-8 路径"),
+            "vendor/sub",
+        ],
+    );
+    git(&super_repo, &["commit", "-qm", "chore: 添加子模块"]);
+    git(
+        &super_repo,
+        &["submodule", "update", "--init", "--recursive"],
+    );
+    let submodule = super_repo.join("vendor/sub");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&submodule, ProjectOptions::default())
+        .expect("应能登记子模块检出");
+
+    let error = control
+        .migrate_project("sub", false, false)
+        .expect_err("子模块检出不应迁移");
+    assert!(matches!(error, GiftError::CannotMigrateSubmodule(_)));
+    assert!(submodule.exists());
+}
+
+#[test]
+fn migrate_parent_repo_with_initialized_submodule() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let super_repo = make_repo(temp.path(), "super", "main");
+    git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            upstream.to_str().expect("UTF-8 路径"),
+            "vendor/sub",
+        ],
+    );
+    git(&super_repo, &["commit", "-qm", "chore: 添加子模块"]);
+    git(
+        &super_repo,
+        &["submodule", "update", "--init", "--recursive"],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&super_repo, ProjectOptions::default())
+        .expect("登记父仓库");
+
+    let result = control
+        .migrate_project("super", false, false)
+        .expect("带子模块的父仓库应能迁移");
+    assert!(result.moved);
+    assert!(result.destination.join("vendor/sub/.git").exists());
+    assert_eq!(
+        git(&result.destination, &["submodule", "status"])
+            .lines()
+            .count(),
+        1
+    );
+    assert!(git(&result.destination, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn migrate_warns_about_relative_remote() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["remote", "add", "upstream", "../upstream"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let result = control
+        .migrate_project("product", false, true)
+        .expect("dry-run 应成功");
+    assert!(result.dry_run && result.moved);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("相对路径")),
+        "应提示相对远端路径：{:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn migrate_already_managed_is_noop() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let mut control = init_control(&temp);
+    control
+        .clone_project(
+            upstream.to_str().expect("UTF-8 路径"),
+            ProjectOptions {
+                name: Some("cloned".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("clone 项目");
+
+    let result = control
+        .migrate_project("cloned", false, false)
+        .expect("已 managed 应是 no-op");
+    assert!(!result.moved);
+    assert_eq!(result.ownership_before, Ownership::Managed);
 }

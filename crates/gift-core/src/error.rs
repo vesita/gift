@@ -8,7 +8,7 @@ pub type GiftResult<T> = Result<T, GiftError>;
 
 #[derive(Debug, Error)]
 pub enum GiftError {
-    #[error("未找到控制目录：{0} 下没有 gift.toml；先运行 `gift init` 初始化")]
+    #[error("未找到控制目录：{0} 下没有 .gift/projects.toml；先运行 `gift init` 初始化")]
     NotInitialized(PathBuf),
 
     #[error("控制目录已初始化：{0}")]
@@ -61,6 +61,15 @@ pub enum GiftError {
 
     #[error("项目 {0} 还有工具管理的工作树：{1}；先删除工作树再移除项目")]
     ProjectHasWorktrees(String, String),
+
+    #[error("项目 {0} 还有链接工作树：{1}；迁移会破坏它们，先删除或移出")]
+    ProjectHasLinkedWorktrees(String, String),
+
+    #[error("不能迁移子模块检出：{0}；子模块的 Git 元数据属于父仓库")]
+    CannotMigrateSubmodule(PathBuf),
+
+    #[error("不能把仓库移动到自身内部：{0} -> {1}")]
+    MigrateIntoOwnSubdir(PathBuf, PathBuf),
 
     #[error("项目 {0} 找不到工作树 {1}")]
     WorktreeNotFound(String, String),

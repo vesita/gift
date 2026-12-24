@@ -420,3 +420,96 @@ fn status_json_contains_projects_and_worktrees() {
     assert_eq!(status[0]["project"]["id"], "demo");
     assert_eq!(status[0]["worktrees"][0]["branch"], "trunk");
 }
+
+#[test]
+fn project_add_move_migrates_repo_into_projects() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+        "--move",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("已登记项目: demo"))
+    .stdout(predicate::str::contains("已迁移项目"));
+
+    assert!(!repo.exists());
+    assert!(control.join("projects/demo/.git").exists());
+    let list = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "list",
+        "--json",
+    ]);
+    assert_eq!(list[0]["ownership"], "managed");
+    assert_eq!(
+        list[0]["path"],
+        control
+            .canonicalize()
+            .expect("控制目录")
+            .join("projects/demo")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+}
+
+#[test]
+fn project_migrate_supports_dry_run_then_moves() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+        "--dry-run",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("[dry-run] 将迁移项目"));
+    assert!(repo.exists());
+    assert!(!control.join("projects/demo").exists());
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("已迁移项目"));
+    assert!(!repo.exists());
+    assert!(control.join("projects/demo/.git").exists());
+}

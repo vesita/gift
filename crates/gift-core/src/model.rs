@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GiftError, GiftResult};
 
-pub const MANIFEST_NAME: &str = "gift.toml";
+pub const STATE_DIR: &str = ".gift";
+pub const MANIFEST_NAME: &str = "projects.toml";
 pub const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +127,17 @@ pub struct ProjectStatus {
 pub struct InitResult {
     pub root: PathBuf,
     pub manifest_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrateResult {
+    pub id: String,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub dry_run: bool,
+    pub moved: bool,
+    pub ownership_before: Ownership,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]

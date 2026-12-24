@@ -1,6 +1,6 @@
 # gift
 
-任意 Git 仓库的多项目工作树控制器。工具占据一个控制目录，项目由工具登记，工作树由工具创建与删除；首版只做项目登记和工作树生命周期，**不自动合并、不自动清理、不自动 fetch/push**。
+任意 Git 仓库的多项目工作树控制器。工具占据一个控制目录，内部状态全部收在 `.gift/`，项目由工具登记，工作树由工具创建与删除；首版只做项目登记、仓库迁移和工作树生命周期，**不自动合并、不自动清理、不自动 fetch/push**。
 
 `gift` 不依赖 `example-project`，也不要求仓库里有任何特定文件、分支模型或脚本。`example-project` 只是可以登记进来的一个普通项目。
 
@@ -14,6 +14,7 @@ gift init ~/workhub
 cd ~/workhub
 
 gift project add /path/to/repo --name demo
+gift project add /path/to/other --name other --move
 gift worktree add demo feat/login --new
 gift worktree list demo
 gift status
@@ -24,17 +25,20 @@ gift project remove demo
 gift-tui --root ~/workhub
 ```
 
-也可以 `cargo install --path crates/gift-cli` 安装 `gift`，`cargo install --path crates/gift-tui` 安装 `gift-tui`。全局选项 `--root <DIR>` 可以指定控制目录；省略时从当前目录向上查找 `gift.toml`。
+也可以 `cargo install --path crates/gift-cli` 安装 `gift`，`cargo install --path crates/gift-tui` 安装 `gift-tui`。全局选项 `--root <DIR>` 可以指定控制目录；省略时从当前目录向上查找 `.gift/projects.toml`。
+
+当前是原型阶段，`.gift/` 布局和清单格式可能继续调整，不做旧布局兼容。
 
 ## 控制目录
 
 ```text
 workhub/
-  gift.toml              # 清单：项目登记与项目级配置
-  projects/              # project clone 的仓库
+  .gift/                 # 工具内部状态，类似 .git/
+    projects.toml        # 清单：项目登记与项目级配置
+    logs/                # 预留
+    locks/               # 项目锁与控制目录锁
+  projects/              # managed 项目的主检出
   worktrees/<项目>/<分支> # 工具创建的工作树
-  logs/                  # 预留
-  locks/                 # 项目锁与控制目录锁
 ```
 
 清单只记录意图，运行态每次都从 Git 读取：
@@ -43,8 +47,8 @@ workhub/
 version = 1
 
 [projects.demo]
-path = "/path/to/workhub/example-project"
-ownership = "adopted"
+path = "projects/demo"
+ownership = "managed"
 remote = "origin"
 default_branch = "master"
 worktree_root = "worktrees/demo"
@@ -55,14 +59,17 @@ worktree_root = "worktrees/demo"
 - `adopted`：登记现有仓库，不移动、不修改原仓库；
 - `managed`：`project clone` 到控制目录的 `projects/<项目>`。
 
+`project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。迁移要求仓库位于同一文件系统、没有链接工作树、不是子模块检出、没有进行中的合并/变基；主工作树有未提交改动时需要显式 `--force`。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
+
 两种项目在 `project remove` 时都**只移除登记**，不删除仓库。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
 
 ## 命令
 
 ```text
 gift init [目录]
-gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>]
+gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--move]
 gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>]
+gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run]
 gift [--root <控制目录>] project list [--json]
 gift [--root <控制目录>] project show <项目> [--json]
 gift [--root <控制目录>] project remove <项目>
@@ -79,6 +86,7 @@ gift [--root <控制目录>] status [项目] [--json]
 - 不自动 `fetch`、`push`、创建 Tag、合并或变基；
 - 不删除分支：`worktree remove` 只删除工作树；
 - 不自动清理工作树或仓库：`project remove` 只移除登记；
+- `project migrate` 只移动仓库并更新清单；有链接工作树、子模块检出、合并/变基中时拒绝，脏主工作树默认拒绝（`--force` 显式越过）；
 - `project clone` 不递归初始化子模块；需要时由项目自己执行；
 - 不执行项目脚本；门禁、合并、子模块初始化等流程能力尚未提供；
 - `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；
@@ -93,6 +101,7 @@ gift [--root <控制目录>] status [项目] [--json]
 - 远端默认取 `origin`，否则取唯一远端；没有远端也能登记；
 - 支持普通 clone、bare 仓库和 linked worktree；项目路径若是子目录，会归一到仓库顶层；
 - 仓库已有的手工工作树会显示为「外部」，工具不会删除它们；只有 `worktrees/<项目>/` 下的工作树标记为「工具管理」；
+- 工作树目录名把分支里的 `/` 编码为 `~`（例如 `feat/login` → `worktrees/<项目>/feat~login`），避免嵌套路径，也便于在文件系统里直接看到分支；
 - 控制目录不能位于项目仓库内，项目也不能是控制目录本身；
 - 首版按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
 - 首版面向 Unix（Linux/macOS），因为锁使用 POSIX 记录锁；Windows 尚未验证。
@@ -104,6 +113,7 @@ gift [--root <控制目录>] status [项目] [--json]
 - `gift-tui`：终端渲染与事件；不直接执行 Git 命令。
 - 只调用系统 `git`，解析 `--porcelain` / `-z` 输出；不引入第二套 Git 实现。
 - 清单是意图，Git 是运行态事实；`status` 每次从 Git 推导，不维护第二份状态缓存。
+- `.gift/` 是控制目录内部状态；`projects/` 和 `worktrees/` 是可见内容。managed 项目的 Git 元数据也在控制目录内；adopted 项目的 Git 元数据仍在外部仓库。
 - 清单写入先写临时文件、同步、再原子替换。
 
 ## TUI
@@ -132,12 +142,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并中保护和 JSON 输出。
+测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并中保护、分支路径编码和 JSON 输出。
 
 ## 尚未提供
 
 - 自动合并、同步、门禁、发布流程；
 - 子模块初始化、提交模板、fetch/push；
+- 跨文件系统迁移（会直接报错，需改用 `project clone`）；
 - 按路径删除 detached 工作树（首版按分支定位工具管理的工作树）；
 - 删除项目仓库（首版只有移除登记）；
 - Windows 支持。

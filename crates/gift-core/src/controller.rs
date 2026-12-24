@@ -12,8 +12,8 @@ use rustix::fs::{FlockOperation, fcntl_lock};
 use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
-    InitResult, MANIFEST_NAME, Manifest, Ownership, ProjectEntry, ProjectOptions, ProjectStatus,
-    ProjectSummary, WorktreeAddOptions, WorktreeInfo,
+    InitResult, MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry, ProjectOptions,
+    ProjectStatus, ProjectSummary, STATE_DIR, WorktreeAddOptions, WorktreeInfo,
 };
 use crate::repo;
 
@@ -69,16 +69,21 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// 在 `root` 创建控制目录、基础子目录和空的 `gift.toml`。
+    /// 在 `root` 创建控制目录、`.gift/` 内部状态和空的 `.gift/projects.toml`。
     pub fn init(root: &Path) -> GiftResult<InitResult> {
         fs::create_dir_all(root).map_err(|e| GiftError::io(root, e))?;
         let root = root.canonicalize().map_err(|e| GiftError::io(root, e))?;
-        let manifest_path = root.join(MANIFEST_NAME);
+        let manifest_path = manifest_path(&root);
         if manifest_path.exists() {
             return Err(GiftError::AlreadyInitialized(root));
         }
-        for name in [PROJECTS_DIR, WORKTREES_DIR, LOGS_DIR, LOCKS_DIR] {
-            let path = root.join(name);
+        for path in [
+            root.join(PROJECTS_DIR),
+            root.join(WORKTREES_DIR),
+            root.join(STATE_DIR),
+            root.join(STATE_DIR).join(LOGS_DIR),
+            root.join(STATE_DIR).join(LOCKS_DIR),
+        ] {
             fs::create_dir_all(&path).map_err(|e| GiftError::io(&path, e))?;
         }
         Manifest::default().save(&manifest_path)?;
@@ -91,11 +96,11 @@ impl Controller {
     /// 打开已有控制目录；不会隐式创建或修改任何文件。
     pub fn open(root: &Path) -> GiftResult<Self> {
         let root = root.canonicalize().map_err(|e| GiftError::io(root, e))?;
-        let manifest_path = root.join(MANIFEST_NAME);
-        if !manifest_path.is_file() {
+        let manifest = manifest_path(&root);
+        if !manifest.is_file() {
             return Err(GiftError::NotInitialized(root));
         }
-        let manifest = Manifest::load(&manifest_path)?;
+        let manifest = Manifest::load(&manifest)?;
         Ok(Self { root, manifest })
     }
 
@@ -104,7 +109,7 @@ impl Controller {
     }
 
     pub fn manifest_path(&self) -> PathBuf {
-        self.root.join(MANIFEST_NAME)
+        manifest_path(&self.root)
     }
 
     fn reload_manifest(&self) -> GiftResult<Manifest> {
@@ -120,7 +125,7 @@ impl Controller {
     }
 
     fn lock_file(&self, name: &str) -> GiftResult<LockGuard> {
-        let dir = self.root.join(LOCKS_DIR);
+        let dir = self.root.join(STATE_DIR).join(LOCKS_DIR);
         fs::create_dir_all(&dir).map_err(|e| GiftError::io(&dir, e))?;
         let path = dir.join(name);
         {
@@ -300,6 +305,154 @@ impl Controller {
         Ok(())
     }
 
+    /// 把已登记项目的仓库移动到 `projects/<id>`，并改为 managed。
+    ///
+    /// 迁移前拒绝：子模块检出、链接工作树、合并/变基中、脏工作树（除非 `--force`）。
+    /// 目标已存在、仓库在自身子目录、跨文件系统时不移动。移动后清单写入失败会尝试移回。
+    pub fn migrate_project(
+        &mut self,
+        id: &str,
+        force: bool,
+        dry_run: bool,
+    ) -> GiftResult<MigrateResult> {
+        let _root_lock = self.lock_root()?;
+        let _project_lock = self.lock_project(id)?;
+        let mut manifest = self.reload_manifest()?;
+        let entry = manifest
+            .projects
+            .get(id)
+            .cloned()
+            .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
+        let project = project_from_entry(&self.root, id, &entry)?;
+        let source = project.path.clone();
+        let destination = self.root.join(PROJECTS_DIR).join(id);
+        let ownership_before = project.ownership;
+        let already_there = path_eq(&source, &destination);
+
+        if already_there {
+            let warnings = migration_warnings(&source);
+            if dry_run || ownership_before == Ownership::Managed {
+                return Ok(MigrateResult {
+                    id: id.to_string(),
+                    source,
+                    destination,
+                    dry_run,
+                    moved: false,
+                    ownership_before,
+                    warnings,
+                });
+            }
+            let entry = manifest
+                .projects
+                .get_mut(id)
+                .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
+            entry.path = PathBuf::from(PROJECTS_DIR).join(id);
+            entry.ownership = Ownership::Managed;
+            manifest.save(&self.manifest_path())?;
+            self.manifest = manifest;
+            return Ok(MigrateResult {
+                id: id.to_string(),
+                source,
+                destination,
+                dry_run: false,
+                moved: false,
+                ownership_before,
+                warnings,
+            });
+        }
+
+        if destination.exists() {
+            return Err(GiftError::DestinationExists(destination));
+        }
+        if destination.starts_with(&source) {
+            return Err(GiftError::MigrateIntoOwnSubdir(source, destination));
+        }
+        if is_submodule_checkout(&source)? {
+            return Err(GiftError::CannotMigrateSubmodule(source));
+        }
+        let worktrees = self.worktrees_for(&project)?;
+        let linked: Vec<String> = worktrees
+            .iter()
+            .filter(|row| !path_eq(&row.path, &source))
+            .map(|row| row.path.display().to_string())
+            .collect();
+        if !linked.is_empty() {
+            return Err(GiftError::ProjectHasLinkedWorktrees(
+                id.to_string(),
+                linked.join("、"),
+            ));
+        }
+        if operation_in_progress(&source) {
+            return Err(GiftError::WorktreeOperationInProgress(source));
+        }
+        let bare = git::text(&source, &["rev-parse", "--is-bare-repository"])? == "true";
+        if !bare && !force && worktree_dirty(&source)? {
+            return Err(GiftError::WorktreeDirty(source));
+        }
+        let warnings = migration_warnings(&source);
+        if dry_run {
+            return Ok(MigrateResult {
+                id: id.to_string(),
+                source,
+                destination,
+                dry_run: true,
+                moved: true,
+                ownership_before,
+                warnings,
+            });
+        }
+
+        let projects_dir = self.root.join(PROJECTS_DIR);
+        fs::create_dir_all(&projects_dir).map_err(|e| GiftError::io(&projects_dir, e))?;
+        fs::rename(&source, &destination).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::CrossesDevices {
+                GiftError::Other(format!(
+                    "跨文件系统迁移不受支持：{} -> {}；请改用 `gift project clone` 重新导入",
+                    source.display(),
+                    destination.display()
+                ))
+            } else {
+                GiftError::io(&source, e)
+            }
+        })?;
+        let check = git::run(&destination, &["rev-parse", "--git-dir"]);
+        let readable = matches!(check, Ok(ref output) if output.status.success());
+        if !readable {
+            let _ = fs::rename(&destination, &source);
+            return Err(GiftError::Other(format!(
+                "迁移后无法在 {} 读取 Git 元数据；已尝试移回 {}",
+                destination.display(),
+                source.display()
+            )));
+        }
+        let Some(entry) = manifest.projects.get_mut(id) else {
+            let _ = fs::rename(&destination, &source);
+            return Err(GiftError::ProjectNotFound(id.to_string()));
+        };
+        entry.path = PathBuf::from(PROJECTS_DIR).join(id);
+        entry.ownership = Ownership::Managed;
+        if let Err(error) = manifest.save(&self.manifest_path()) {
+            let rollback = fs::rename(&destination, &source);
+            if let Err(rollback_error) = rollback {
+                return Err(GiftError::Other(format!(
+                    "迁移后写入清单失败：{error}；回滚移动也失败：{rollback_error}（仓库当前在 {}）",
+                    destination.display()
+                )));
+            }
+            return Err(error);
+        }
+        self.manifest = manifest;
+        Ok(MigrateResult {
+            id: id.to_string(),
+            source,
+            destination,
+            dry_run: false,
+            moved: true,
+            ownership_before,
+            warnings,
+        })
+    }
+
     pub fn project_status(&self, id: Option<&str>) -> GiftResult<Vec<ProjectStatus>> {
         let projects = match id {
             Some(id) => vec![self.project(id)?],
@@ -381,7 +534,7 @@ impl Controller {
             });
         }
 
-        let destination = project.worktree_root.join(branch);
+        let destination = project.worktree_root.join(worktree_dir_name(branch));
         if destination.exists() {
             return Err(GiftError::WorktreePathExists(destination));
         }
@@ -475,7 +628,7 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
         current = current.parent()?.to_path_buf();
     }
     loop {
-        if current.join(MANIFEST_NAME).is_file() {
+        if manifest_path(&current).is_file() {
             return Some(current);
         }
         if !current.pop() {
@@ -506,14 +659,60 @@ fn project_from_entry(root: &Path, id: &str, entry: &ProjectEntry) -> GiftResult
     })
 }
 
+fn manifest_path(root: &Path) -> PathBuf {
+    root.join(STATE_DIR).join(MANIFEST_NAME)
+}
+
 fn release_lock(path: &Path) {
     if let Ok(mut held) = HELD_LOCKS.lock() {
         held.remove(path);
     }
 }
 
+fn is_submodule_checkout(repo: &Path) -> GiftResult<bool> {
+    let output = git::run(repo, &["rev-parse", "--show-superproject-working-tree"])?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+fn migration_warnings(repo: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let remotes = git::text(repo, &["remote"]).unwrap_or_default();
+    for name in remotes.lines().filter(|line| !line.is_empty()) {
+        let url = git::text(repo, &["remote", "get-url", name]).unwrap_or_default();
+        if is_relative_local_url(&url) {
+            warnings.push(format!(
+                "远端 {name} 使用相对路径 {url}；迁移后可能需要更新"
+            ));
+        }
+    }
+    if let Ok(output) = git::run(repo, &["config", "--get", "core.worktree"])
+        && output.status.success()
+        && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    {
+        warnings.push("仓库设置了 core.worktree；迁移后请检查".into());
+    }
+    warnings
+}
+
+fn is_relative_local_url(url: &str) -> bool {
+    !url.is_empty()
+        && !url.contains("://")
+        && !url.contains(':')
+        && !url.starts_with('/')
+        && !url.starts_with('~')
+}
+
 fn default_worktree_root(id: &str) -> PathBuf {
     PathBuf::from(WORKTREES_DIR).join(id)
+}
+
+/// 分支名里的 `/` 不能直接做目录层级：`foo` 与 `foo/bar` 会互相占位。
+/// Git 分支名不允许 `~`，所以把 `/` 换成 `~` 是单射，也不会和真实分支名碰撞。
+fn worktree_dir_name(branch: &str) -> String {
+    branch.replace('/', "~")
 }
 
 fn stored_path(root: &Path, repo_root: &Path) -> PathBuf {
