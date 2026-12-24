@@ -17,8 +17,8 @@ use gift_core::{
     version,
     about = "任意 Git 仓库的多项目工作树控制器",
     long_about = "gift 在一个控制目录里登记多个 Git 仓库，管理工作树。\n\
-                  首版只做登记与工作树生命周期：不自动 fetch/push、不自动合并、\n\
-                  不删除分支、不自动清理工作树，也不执行项目脚本。"
+                  状态全部放在控制目录的 .gift/；支持项目迁移、工作树生命周期和自举。\n\
+                  不自动 fetch/push、不自动合并、不删除分支、不自动清理工作树，也不执行项目脚本。"
 )]
 struct Cli {
     /// 控制目录；默认从当前目录向上查找 .gift/projects.toml
@@ -439,7 +439,9 @@ fn print_worktrees(worktrees: &[WorktreeInfo], indent: &str) {
             Some(false) => "干净",
             None => "未知",
         };
-        let ownership = if row.managed {
+        let ownership = if row.primary {
+            "主检出"
+        } else if row.managed {
             "工具管理"
         } else {
             "外部"

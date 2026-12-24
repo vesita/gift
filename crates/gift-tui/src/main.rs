@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use gift_core::{
-    Controller, GiftError, GiftResult, Ownership, ProjectStatus, WorktreeInfo, find_root,
+    Controller, GiftError, GiftResult, Ownership, ProjectStatus, WorktreeAddOptions, WorktreeInfo,
+    find_root,
 };
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -293,6 +294,7 @@ struct Confirm {
 enum WorkerMsg {
     Loaded(Result<Vec<ProjectStatus>, String>),
     Removed(Result<String, String>),
+    Added(Result<String, String>),
 }
 
 struct App {
@@ -307,6 +309,7 @@ struct App {
     message: Option<String>,
     error: Option<String>,
     confirm: Option<Confirm>,
+    add: Option<String>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 }
@@ -326,6 +329,7 @@ impl App {
             message: None,
             error: None,
             confirm: None,
+            add: None,
             tx,
             rx,
         }
@@ -390,6 +394,15 @@ impl App {
                 self.refresh();
             }
             WorkerMsg::Removed(Err(error)) => {
+                self.pending = false;
+                self.error = Some(error);
+            }
+            WorkerMsg::Added(Ok(message)) => {
+                self.pending = false;
+                self.message = Some(message);
+                self.refresh();
+            }
+            WorkerMsg::Added(Err(error)) => {
                 self.pending = false;
                 self.error = Some(error);
             }
@@ -508,6 +521,56 @@ impl App {
         });
     }
 
+    fn request_add(&mut self) {
+        if self.loading || self.pending {
+            return;
+        }
+        if self.selected_project().is_none() {
+            self.message = Some("先选择项目".into());
+            return;
+        }
+        self.add = Some(String::new());
+    }
+
+    fn confirm_add(&mut self) {
+        let Some(branch) = self.add.take() else {
+            return;
+        };
+        let branch = branch.trim().to_string();
+        if branch.is_empty() {
+            self.add = Some(branch);
+            self.message = Some("分支名不能为空".into());
+            return;
+        }
+        let Some(project) = self.selected_project().map(|row| row.project.id.clone()) else {
+            return;
+        };
+        if self.pending {
+            self.add = Some(branch);
+            return;
+        }
+        self.pending = true;
+        self.error = None;
+        let tx = self.tx.clone();
+        let root = self.root.clone();
+        thread::spawn(move || {
+            let result = Controller::open(&root)
+                .and_then(|controller| {
+                    controller.worktree_add(
+                        &project,
+                        &branch,
+                        &WorktreeAddOptions {
+                            new_branch: true,
+                            from: None,
+                        },
+                    )
+                })
+                .map(|worktree| format!("已创建工作树: {branch} -> {}", worktree.path.display()))
+                .map_err(|error| error.to_string());
+            let _ = tx.send(WorkerMsg::Added(result));
+        });
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
@@ -516,6 +579,24 @@ impl App {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.confirm_delete(),
                 KeyCode::Char('n') | KeyCode::Esc => self.confirm = None,
+                _ => {}
+            }
+            return false;
+        }
+        if self.add.is_some() {
+            match key.code {
+                KeyCode::Char(ch) => {
+                    if let Some(input) = self.add.as_mut() {
+                        input.push(ch);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(input) = self.add.as_mut() {
+                        input.pop();
+                    }
+                }
+                KeyCode::Enter => self.confirm_add(),
+                KeyCode::Esc => self.add = None,
                 _ => {}
             }
             return false;
@@ -540,6 +621,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Char('d') => self.request_delete(),
+            KeyCode::Char('a') => self.request_add(),
             _ => {}
         }
         false
@@ -705,7 +787,9 @@ fn render(frame: &mut Frame, app: &mut App) {
         Span::styled("↑/↓", theme.accent_style()),
         Span::raw(" 选择  "),
         Span::styled("d", theme.accent_style()),
-        Span::raw(" 删除干净工作树"),
+        Span::raw(" 删除干净工作树  "),
+        Span::styled("a", theme.accent_style()),
+        Span::raw(" 新建分支工作树"),
     ])];
     if let Some(error) = &app.error {
         footer_lines.push(Line::from(vec![
@@ -769,6 +853,48 @@ fn render(frame: &mut Frame, app: &mut App) {
             .wrap(Wrap { trim: true });
         frame.render_widget(paragraph, popup);
     }
+
+    if let Some(input) = &app.add {
+        let area = frame.area();
+        let width = area.width.min(72);
+        let height = 7;
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let popup = Rect::new(x, y, width, height);
+        frame.render_widget(Clear, popup);
+        let project = app
+            .selected_project()
+            .map(|row| row.project.id.clone())
+            .unwrap_or_default();
+        let text = vec![
+            Line::from(Span::styled(
+                format!("项目: {project}"),
+                theme.text_style().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::raw("分支名: "),
+                Span::styled(format!("{input}▏"), theme.accent_style()),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(" Enter 创建 ", theme.brand_style()),
+                Span::raw("  "),
+                Span::styled(" Esc 取消 ", theme.muted_style()),
+            ]),
+        ];
+        let paragraph = Paragraph::new(text)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Line::from(Span::styled(
+                        "新建分支工作树",
+                        theme.title_style(),
+                    )))
+                    .border_style(theme.accent_style()),
+            )
+            .wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, popup);
+    }
 }
 
 fn panel_block(title: String, theme: &Theme) -> Block<'static> {
@@ -817,7 +943,9 @@ fn worktree_line(row: &WorktreeInfo, theme: &Theme) -> Line<'static> {
         Some(false) => (theme.icons.clean, "干净", theme.success_style()),
         None => (theme.icons.warning, "未知", theme.muted_style()),
     };
-    let (ownership, ownership_style) = if row.managed {
+    let (ownership, ownership_style) = if row.primary {
+        ("主检出", theme.muted_style())
+    } else if row.managed {
         ("工具", theme.accent_alt_style())
     } else {
         ("外部", theme.muted_style())
@@ -900,6 +1028,7 @@ mod tests {
                 bare: false,
                 locked: false,
                 prunable: false,
+                primary: false,
                 managed: true,
                 dirty: Some(false),
                 operation_in_progress: false,
@@ -970,5 +1099,16 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("gift"));
+    }
+
+    #[test]
+    fn a_opens_add_modal_and_esc_cancels() {
+        let mut app = app_with_data();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), event::KeyModifiers::NONE));
+        assert!(app.add.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), event::KeyModifiers::NONE));
+        assert_eq!(app.add.as_deref(), Some("f"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        assert!(app.add.is_none());
     }
 }

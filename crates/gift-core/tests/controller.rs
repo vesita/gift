@@ -446,6 +446,12 @@ fn status_reports_dirty_worktrees() {
     write(&added.path.join("README.md"), "changed\n");
 
     let statuses = control.project_status(Some("product")).expect("状态");
+    let main = statuses[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("main"))
+        .expect("应包含主检出");
+    assert!(main.primary);
     let feature = statuses[0]
         .worktrees
         .iter()

@@ -110,6 +110,8 @@ pub struct WorktreeInfo {
     pub bare: bool,
     pub locked: bool,
     pub prunable: bool,
+    /// 项目的主检出（通常是 projects/<id> 或 adopted 的仓库根）。
+    pub primary: bool,
     /// 只有位于项目 worktree_root 下的工作树才由本工具管理。
     pub managed: bool,
     /// None 表示无法取得状态（例如 bare 或 prunable 工作树）。

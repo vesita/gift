@@ -1,6 +1,6 @@
 # gift 仓库约定
 
-- 本仓是独立的 Rust workspace；不要引入 `example-project` 的配置、私有依赖或部署逻辑。
+- 本仓是独立的 Rust workspace；不要引入外部项目的配置、私有依赖或部署逻辑。
 - 分层：`gift-core` 不依赖终端/UI；`gift-cli` 只做参数组装与展示；`gift-tui` 只做终端渲染与事件，所有操作调用 core。
 - 控制目录内部状态统一放 `.gift/`（`projects.toml`、`locks/`、`logs/`）；`projects/` 是 managed 仓库，`worktrees/` 是工具工作树。原型阶段不做旧布局兼容。
 - Git 操作一律走系统 `git` 子进程，解析 `--porcelain` / `-z` 输出；不要引入 `git2` / `gix` 作为写入层。

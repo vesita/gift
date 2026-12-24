@@ -479,6 +479,7 @@ impl Controller {
         let raw = git::raw_text(&project.path, &["worktree", "list", "--porcelain", "-z"])?;
         let mut worktrees = parse_worktrees(&raw);
         for row in &mut worktrees {
+            row.primary = path_eq(&row.path, &project.path);
             row.managed = is_within(&project.worktree_root, &row.path);
             if !row.bare && row.path.exists() {
                 row.dirty = worktree_dirty(&row.path).ok();
@@ -875,6 +876,7 @@ fn parse_worktree_record(fields: &[&str]) -> Option<WorktreeInfo> {
         bare,
         locked,
         prunable,
+        primary: false,
         managed: false,
         dirty: None,
         operation_in_progress: false,
@@ -890,32 +892,20 @@ fn worktree_dirty(repo: &Path) -> GiftResult<bool> {
 }
 
 fn operation_in_progress(repo: &Path) -> bool {
-    let direct = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "BISECT_LOG"]
-        .iter()
-        .any(|name| git_path(repo, name).is_some_and(|path| path.exists()));
+    let Ok(git_dir) = git::text(repo, &["rev-parse", "--absolute-git-dir"]) else {
+        return false;
+    };
+    let git_dir = PathBuf::from(git_dir);
     // REBASE_HEAD 可能在 rebase 结束后残留；真正进行中的 rebase 一定带 rebase-merge 或 rebase-apply。
-    let rebase = ["rebase-merge", "rebase-apply"]
-        .iter()
-        .any(|name| git_path(repo, name).is_some_and(|path| path.exists()));
-    direct || rebase
-}
-
-fn git_path(repo: &Path, name: &str) -> Option<PathBuf> {
-    let output = git::run(repo, &["rev-parse", "--git-path", name]).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(trimmed);
-    Some(if path.is_absolute() {
-        path
-    } else {
-        repo.join(path)
-    })
+    [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|name| git_dir.join(name).exists())
 }
 
 fn is_within(root: &Path, path: &Path) -> bool {
