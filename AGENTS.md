@@ -1,0 +1,19 @@
+# gift 仓库约定
+
+- 本仓是独立的 Rust workspace；不要引入 `example-project` 的配置、私有依赖或部署逻辑。
+- 分层：`gift-core` 不依赖终端/UI；`gift-cli` 只做参数组装与展示。后续 `gift-tui` 也只调用 core。
+- Git 操作一律走系统 `git` 子进程，解析 `--porcelain` / `-z` 输出；不要引入 `git2` / `gix` 作为写入层。
+- 清单是意图，Git 是运行态事实；不要为分支、工作树状态维护第二份缓存。
+- 默认保守：不自动 fetch/push、不自动合并、不自动删除分支或工作树、不自动清理仓库、不执行项目脚本。破坏性动作必须有显式参数和二次确认（TUI）。
+- 删除工作树只允许项目 `worktree_root` 下的路径；脏、合并/变基中、当前目录在其中的工作树拒绝删除。
+- 项目锁使用 `fcntl` 记录锁加进程内登记；不要改回 `flock`，`git` 子进程在 fork/exec 之间会短暂共享锁描述符。
+- 测试使用真实临时 Git 仓库；不要用 mock 替代 Git 行为。
+- 提交信息：`type(scope): 中文标题`，空行后写正文；不要自动 push。
+
+## 验证
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```

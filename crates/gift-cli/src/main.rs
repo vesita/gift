@@ -1,0 +1,382 @@
+//! gift 命令行：只做参数组装与展示，所有项目/工作树语义在 gift-core。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use gift_core::{
+    Controller, GiftError, GiftResult, ProjectOptions, ProjectStatus, ProjectSummary,
+    WorktreeAddOptions, WorktreeInfo, find_root,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "gift",
+    version,
+    about = "任意 Git 仓库的多项目工作树控制器",
+    long_about = "gift 在一个控制目录里登记多个 Git 仓库，管理工作树。\n\
+                  首版只做登记与工作树生命周期：不自动 fetch/push、不自动合并、\n\
+                  不删除分支、不自动清理工作树，也不执行项目脚本。"
+)]
+struct Cli {
+    /// 控制目录；默认从当前目录向上查找 gift.toml
+    #[arg(long, global = true, value_name = "DIR")]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// 初始化一个控制目录
+    Init {
+        /// 控制目录；省略时用 --root，否则用当前目录
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+
+    /// 登记、查看或移除项目
+    Project {
+        #[command(subcommand)]
+        command: ProjectCmd,
+    },
+
+    /// 查看、创建或删除工作树
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCmd,
+    },
+
+    /// 查看一个或全部项目的工作树状态
+    Status {
+        /// 只看指定项目
+        project: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCmd {
+    /// 登记现有 Git 仓库（不移动、不修改原仓库）
+    Add {
+        path: PathBuf,
+        /// 项目名；默认取仓库目录名
+        #[arg(long)]
+        name: Option<String>,
+        /// 使用指定远端；默认 origin，其次唯一远端
+        #[arg(long)]
+        remote: Option<String>,
+        /// 指定默认分支；默认从远端 HEAD 或本地分支推断
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
+
+    /// clone 到控制目录并登记（不递归初始化子模块）
+    Clone {
+        url: String,
+        /// 项目名；默认取 URL 最后一段
+        #[arg(long)]
+        name: Option<String>,
+        /// 使用指定远端；默认 origin
+        #[arg(long)]
+        remote: Option<String>,
+        /// 指定默认分支；默认从远端 HEAD 或本地分支推断
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
+
+    /// 列出已登记项目
+    List {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 查看项目及其工作树
+    Show {
+        id: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 只移除项目登记；不删除仓库、分支或工作树
+    Remove { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeCmd {
+    /// 列出项目的工作树
+    List {
+        project: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 为已有分支创建工作树；新建分支必须显式 --new
+    Add {
+        project: String,
+        branch: String,
+        /// 显式创建分支（默认从项目的默认分支开始）
+        #[arg(long)]
+        new: bool,
+        /// 新分支的起点；只能和 --new 一起使用
+        #[arg(long)]
+        from: Option<String>,
+    },
+
+    /// 删除工具管理的工作树；分支保留
+    Remove {
+        project: String,
+        branch: String,
+        /// 显式越过未提交改动检查（合并/变基中仍拒绝）
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("错误: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run(cli: Cli) -> GiftResult<()> {
+    match cli.command {
+        Commands::Init { dir } => {
+            let root = cli.root.unwrap_or(dir);
+            let result = Controller::init(&root)?;
+            println!("已初始化控制目录: {}", result.root.display());
+            println!("清单: {}", result.manifest_path.display());
+            Ok(())
+        }
+        Commands::Project { command } => {
+            let root = resolve_root(cli.root)?;
+            let mut controller = Controller::open(&root)?;
+            match command {
+                ProjectCmd::Add {
+                    path,
+                    name,
+                    remote,
+                    default_branch,
+                } => {
+                    let project = controller.add_project(
+                        &path,
+                        ProjectOptions {
+                            name,
+                            remote,
+                            default_branch,
+                        },
+                    )?;
+                    println!("已登记项目: {}", project.id);
+                    print_project(&project.summary(), "");
+                    Ok(())
+                }
+                ProjectCmd::Clone {
+                    url,
+                    name,
+                    remote,
+                    default_branch,
+                } => {
+                    let project = controller.clone_project(
+                        &url,
+                        ProjectOptions {
+                            name,
+                            remote,
+                            default_branch,
+                        },
+                    )?;
+                    println!("已克隆并登记项目: {}", project.id);
+                    print_project(&project.summary(), "");
+                    Ok(())
+                }
+                ProjectCmd::List { json } => {
+                    let projects: Vec<ProjectSummary> = controller
+                        .projects()?
+                        .into_iter()
+                        .map(|project| project.summary())
+                        .collect();
+                    if json {
+                        print_json(&projects)
+                    } else {
+                        if projects.is_empty() {
+                            println!("（没有已登记项目）");
+                            return Ok(());
+                        }
+                        println!("项目\t所有权\t默认分支\t路径");
+                        for project in &projects {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                project.id,
+                                project.ownership.as_str(),
+                                project.default_branch,
+                                project.path.display()
+                            );
+                        }
+                        Ok(())
+                    }
+                }
+                ProjectCmd::Show { id, json } => {
+                    let statuses = controller.project_status(Some(&id))?;
+                    if json {
+                        print_json(&statuses)
+                    } else {
+                        print_statuses(&statuses);
+                        Ok(())
+                    }
+                }
+                ProjectCmd::Remove { id } => {
+                    controller.remove_project(&id)?;
+                    println!("已移除项目登记: {id}（仓库未删除）");
+                    Ok(())
+                }
+            }
+        }
+        Commands::Worktree { command } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            match command {
+                WorktreeCmd::List { project, json } => {
+                    let worktrees = controller.list_worktrees(&project)?;
+                    if json {
+                        print_json(&worktrees)
+                    } else {
+                        print_worktrees(&worktrees, "");
+                        Ok(())
+                    }
+                }
+                WorktreeCmd::Add {
+                    project,
+                    branch,
+                    new,
+                    from,
+                } => {
+                    let worktree = controller.worktree_add(
+                        &project,
+                        &branch,
+                        &WorktreeAddOptions {
+                            new_branch: new,
+                            from,
+                        },
+                    )?;
+                    if new {
+                        println!(
+                            "已创建分支与工作树: {branch} -> {}",
+                            worktree.path.display()
+                        );
+                    } else {
+                        println!("已创建工作树: {branch} -> {}", worktree.path.display());
+                    }
+                    Ok(())
+                }
+                WorktreeCmd::Remove {
+                    project,
+                    branch,
+                    force,
+                } => {
+                    let removed = controller.worktree_remove(&project, &branch, force)?;
+                    println!("已移除工作树: {branch} -> {}", removed.path.display());
+                    println!("分支保留: {branch}");
+                    Ok(())
+                }
+            }
+        }
+        Commands::Status { project, json } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            let statuses = controller.project_status(project.as_deref())?;
+            if json {
+                print_json(&statuses)
+            } else {
+                if statuses.is_empty() {
+                    println!("（没有已登记项目）");
+                } else {
+                    print_statuses(&statuses);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn resolve_root(root: Option<PathBuf>) -> GiftResult<PathBuf> {
+    if let Some(root) = root {
+        return Ok(root);
+    }
+    let cwd = std::env::current_dir().map_err(|e| GiftError::io(".", e))?;
+    find_root(&cwd).ok_or(GiftError::NotInitialized(cwd))
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> GiftResult<()> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| GiftError::Other(format!("无法序列化 JSON：{e}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn print_project(project: &ProjectSummary, indent: &str) {
+    println!(
+        "{indent}所有权: {}；默认分支: {}；远端: {}",
+        project.ownership.as_str(),
+        project.default_branch,
+        project.remote.as_deref().unwrap_or("无")
+    );
+    println!("{indent}路径: {}", project.path.display());
+    println!("{indent}工作树根: {}", project.worktree_root.display());
+}
+
+fn print_statuses(statuses: &[ProjectStatus]) {
+    for status in statuses {
+        println!("项目: {}", status.project.id);
+        print_project(&status.project, "  ");
+        println!("  工作树:");
+        print_worktrees(&status.worktrees, "    ");
+    }
+}
+
+fn print_worktrees(worktrees: &[WorktreeInfo], indent: &str) {
+    if worktrees.is_empty() {
+        println!("{indent}（没有工作树）");
+        return;
+    }
+    println!("{indent}分支\t路径\t状态\t归属");
+    for row in worktrees {
+        let branch = row.branch.as_deref().unwrap_or("(detached)");
+        let state = match row.dirty {
+            Some(true) => "有未提交改动",
+            Some(false) => "干净",
+            None => "未知",
+        };
+        let ownership = if row.managed {
+            "工具管理"
+        } else {
+            "外部"
+        };
+        let mut flags = String::new();
+        if row.bare {
+            flags.push_str(" [bare]");
+        }
+        if row.prunable {
+            flags.push_str(" [prunable]");
+        }
+        if row.locked {
+            flags.push_str(" [locked]");
+        }
+        if row.operation_in_progress {
+            flags.push_str(" [合并/变基中]");
+        }
+        println!(
+            "{indent}{branch}\t{}\t{state}\t{ownership}{flags}",
+            row.path.display()
+        );
+    }
+}

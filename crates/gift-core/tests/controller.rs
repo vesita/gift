@@ -1,0 +1,413 @@
+//! 核心行为测试：真实临时 Git 仓库，不 mock Git。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gift_core::{Controller, GiftError, Ownership, ProjectOptions, WorktreeAddOptions};
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("应能启动 git");
+    assert!(
+        output.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("应能创建目录");
+    }
+    fs::write(path, text).expect("应能写入测试文件");
+}
+
+fn make_repo(parent: &Path, name: &str, default_branch: &str) -> PathBuf {
+    let repo = parent.join(name);
+    fs::create_dir_all(&repo).expect("应能创建仓库目录");
+    git(&repo, &["init", "-q", "-b", default_branch]);
+    git(&repo, &["config", "user.name", "Gift Test"]);
+    git(&repo, &["config", "user.email", "gift@example.test"]);
+    write(&repo.join("README.md"), "base\n");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-qm", "chore: 初始提交"]);
+    repo
+}
+
+fn init_control(temp: &TempDir) -> Controller {
+    let root = temp.path().join("control");
+    Controller::init(&root).expect("应能初始化控制目录");
+    Controller::open(&root).expect("应能打开控制目录")
+}
+
+#[test]
+fn init_creates_manifest_and_directories() {
+    let temp = TempDir::new().expect("临时目录");
+    let root = temp.path().join("control");
+    let result = Controller::init(&root).expect("应能初始化");
+    assert!(result.manifest_path.is_file());
+    for name in ["projects", "worktrees", "logs", "locks"] {
+        assert!(root.join(name).is_dir(), "{name} 应存在");
+    }
+    assert!(Controller::open(&root).is_ok());
+    assert!(matches!(
+        Controller::init(&root),
+        Err(GiftError::AlreadyInitialized(_))
+    ));
+}
+
+#[test]
+fn add_project_detects_custom_default_branch_without_moving_repo() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "trunk");
+    let mut control = init_control(&temp);
+
+    let project = control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("应能登记项目");
+
+    assert_eq!(project.id, "product");
+    assert_eq!(project.ownership, Ownership::Adopted);
+    assert_eq!(project.default_branch, "trunk");
+    assert_eq!(project.path, repo.canonicalize().expect("仓库路径"));
+    assert!(project.worktree_root.starts_with(control.root()));
+    assert!(repo.join(".git").exists());
+}
+
+#[test]
+fn add_project_rejects_case_insensitive_duplicate_names() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(
+            &repo,
+            ProjectOptions {
+                name: Some("Demo".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("首次登记");
+    let error = control
+        .add_project(
+            &repo,
+            ProjectOptions {
+                name: Some("demo".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect_err("重复名称应被拒绝");
+    assert!(matches!(error, GiftError::ProjectExists(_)));
+}
+
+#[test]
+fn clone_project_is_managed_and_detects_origin_default_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let mut control = init_control(&temp);
+
+    let project = control
+        .clone_project(
+            upstream.to_str().expect("UTF-8 路径"),
+            ProjectOptions {
+                name: Some("cloned".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("应能 clone 并登记");
+
+    assert_eq!(project.ownership, Ownership::Managed);
+    assert_eq!(project.default_branch, "main");
+    assert_eq!(project.remote.as_deref(), Some("origin"));
+    assert!(project.path.starts_with(control.root().join("projects")));
+    assert!(project.path.join(".git").exists());
+}
+
+#[test]
+fn worktree_add_existing_branch_and_remove_keeps_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("应为已有分支创建工作树");
+    assert!(added.managed);
+    assert_eq!(added.branch.as_deref(), Some("feature"));
+    assert!(added.path.starts_with(control.root().join("worktrees")));
+    assert!(added.path.join("README.md").is_file());
+
+    let removed = control
+        .worktree_remove("product", "feature", false)
+        .expect("应能删除干净工作树");
+    assert_eq!(removed.branch.as_deref(), Some("feature"));
+    assert!(!removed.path.exists());
+    assert_eq!(git(&repo, &["branch", "--list", "feature"]), "feature");
+}
+
+#[test]
+fn worktree_add_new_branch_starts_from_default_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "trunk");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let added = control
+        .worktree_add(
+            "product",
+            "feat/new",
+            &WorktreeAddOptions {
+                new_branch: true,
+                from: None,
+            },
+        )
+        .expect("应能创建新分支与工作树");
+
+    assert!(added.path.join("README.md").is_file());
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat/new"]),
+        git(&repo, &["rev-parse", "trunk"])
+    );
+}
+
+#[test]
+fn worktree_add_requires_explicit_new_and_rejects_existing_new() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let missing = control
+        .worktree_add("product", "missing", &WorktreeAddOptions::default())
+        .expect_err("缺失分支不应隐式创建");
+    assert!(matches!(missing, GiftError::BranchNotFound { .. }));
+
+    let existing = control
+        .worktree_add(
+            "product",
+            "feature",
+            &WorktreeAddOptions {
+                new_branch: true,
+                from: None,
+            },
+        )
+        .expect_err("已有分支不应带 --new");
+    assert!(matches!(existing, GiftError::BranchExists { .. }));
+}
+
+#[test]
+fn worktree_remove_rejects_dirty_without_force_and_keeps_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    write(&added.path.join("README.md"), "dirty\n");
+
+    let error = control
+        .worktree_remove("product", "feature", false)
+        .expect_err("脏工作树应被拒绝");
+    assert!(matches!(error, GiftError::WorktreeDirty(_)));
+    assert!(added.path.exists());
+
+    control
+        .worktree_remove("product", "feature", true)
+        .expect("显式 --force 应能删除");
+    assert!(!added.path.exists());
+    assert_eq!(git(&repo, &["branch", "--list", "feature"]), "feature");
+}
+
+#[test]
+fn worktree_remove_rejects_worktree_outside_managed_root() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "external"]);
+    let manual = temp.path().join("manual-external");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "external",
+        ],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let rows = control.list_worktrees("product").expect("列出工作树");
+    let external = rows
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("external"))
+        .expect("应看到外部工作树");
+    assert!(!external.managed);
+
+    let error = control
+        .worktree_remove("product", "external", false)
+        .expect_err("外部工作树不应由本工具删除");
+    assert!(matches!(error, GiftError::WorktreeNotManaged(_)));
+    assert!(manual.exists());
+}
+
+#[test]
+fn worktree_remove_rejects_merge_in_progress_even_with_force() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    let merge_head = git(&added.path, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+    let merge_head = if Path::new(&merge_head).is_absolute() {
+        PathBuf::from(merge_head)
+    } else {
+        added.path.join(merge_head)
+    };
+    write(&merge_head, "");
+
+    let error = control
+        .worktree_remove("product", "feature", true)
+        .expect_err("合并中的工作树不应删除");
+    assert!(matches!(error, GiftError::WorktreeOperationInProgress(_)));
+    assert!(added.path.exists());
+}
+
+#[test]
+fn project_remove_requires_managed_worktrees_removed_and_never_deletes_repo() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+
+    let error = control
+        .remove_project("product")
+        .expect_err("还有工作树时不应移除登记");
+    assert!(matches!(error, GiftError::ProjectHasWorktrees(_, _)));
+
+    control
+        .worktree_remove("product", "feature", false)
+        .expect("删除工作树");
+    control.remove_project("product").expect("移除登记");
+    assert!(control.projects().expect("列出项目").is_empty());
+    assert!(repo.join(".git").exists(), "原仓库必须保留");
+}
+
+#[test]
+fn multiple_projects_are_isolated() {
+    let temp = TempDir::new().expect("临时目录");
+    let first = make_repo(temp.path(), "first", "trunk");
+    let second = make_repo(temp.path(), "second", "main");
+    git(&first, &["branch", "topic"]);
+    git(&second, &["branch", "topic"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&first, ProjectOptions::default())
+        .expect("登记 first");
+    control
+        .add_project(&second, ProjectOptions::default())
+        .expect("登记 second");
+
+    let a = control
+        .worktree_add("first", "topic", &WorktreeAddOptions::default())
+        .expect("first 工作树");
+    let b = control
+        .worktree_add("second", "topic", &WorktreeAddOptions::default())
+        .expect("second 工作树");
+    assert_ne!(a.path, b.path);
+    assert!(a.path.starts_with(control.root().join("worktrees/first")));
+    assert!(b.path.starts_with(control.root().join("worktrees/second")));
+
+    control
+        .worktree_remove("first", "topic", false)
+        .expect("删除 first 工作树");
+    assert!(!a.path.exists());
+    assert!(b.path.exists());
+    assert_eq!(control.projects().expect("列出项目").len(), 2);
+}
+
+#[test]
+fn bare_repo_can_be_registered_and_host_worktrees() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    git(&upstream, &["branch", "topic"]);
+    let bare = temp.path().join("upstream.git");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            upstream.to_str().expect("UTF-8 路径"),
+            bare.to_str().expect("UTF-8 路径"),
+        ],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&bare, ProjectOptions::default())
+        .expect("应能登记 bare 仓库");
+    let added = control
+        .worktree_add("upstream_git", "topic", &WorktreeAddOptions::default())
+        .expect("bare 仓库也应能创建工作树");
+    assert!(added.path.join("README.md").is_file());
+    control
+        .worktree_remove("upstream_git", "topic", false)
+        .expect("删除工作树");
+}
+
+#[test]
+fn status_reports_dirty_worktrees() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    write(&added.path.join("README.md"), "changed\n");
+
+    let statuses = control.project_status(Some("product")).expect("状态");
+    let feature = statuses[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feature"))
+        .expect("应包含 feature");
+    assert_eq!(feature.dirty, Some(true));
+}
