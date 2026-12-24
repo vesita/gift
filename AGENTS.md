@@ -13,6 +13,7 @@
 - TUI 颜色/图标按终端能力降级：`NO_COLOR`、`COLORTERM`/`TERM`、`GIFT_TUI_ICONS`；默认 ASCII，无颜色时用反显，不依赖 Nerd Font。
 - 自举：gift 管理自己的仓库和工作树；`gift self bootstrap` 只登记源码仓库，不移动；`gift self install` 显式执行 `cargo build --release --locked` 并原子替换二进制，不自动 fetch/push。
 - 测试使用真实临时 Git 仓库；不要用 mock 替代 Git 行为。
+- 安装/卸载脚本必须幂等、fail-closed、支持 dry-run；用内容比较和可执行性核对结果，只删除指定二进制，不碰控制目录；不要默认 `sudo`。
 - 提交信息：`type(scope): 中文标题`，空行后写正文；不要自动 push。
 
 ## 验证
@@ -21,4 +22,5 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+bash -n scripts/install.sh scripts/uninstall.sh
 ```

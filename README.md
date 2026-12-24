@@ -29,6 +29,19 @@ gift-tui --root ~/workhub
 
 当前是原型阶段，`.gift/` 布局和清单格式可能继续调整，不做旧布局兼容。
 
+## 安装与卸载脚本
+
+```bash
+scripts/install.sh [--bin-dir DIR] [--no-build] [--dry-run]
+scripts/uninstall.sh [--bin-dir DIR] [--dry-run]
+```
+
+- `install.sh` 默认从当前 gift 源码仓库执行 `cargo build --release --locked -p gift-cli -p gift-tui`，把两个二进制原子替换到 `--bin-dir`；默认目录是 `$GIFT_BIN_DIR` 或 `$HOME/.local/bin`。
+- 重复执行时，目标文件与构建产物字节相同则跳过；不同则替换。安装后用 `cmp`、可执行位和 `--version` 二次核对。
+- `uninstall.sh` 只移除 `gift` 和 `gift-tui`；目录不存在或文件已不存在都返回成功。不会删除 `.gift/`、`projects/`、`worktrees/` 或任何项目数据。
+- `--dry-run` / `--check` 不构建、不写入；`--no-build` 复用已有 `target/release` 产物。退出码 `0` 成功或已是最新，`1` 预检/构建/安装失败，`2` 参数错误。
+- 脚本不调用 `sudo`，权限不足直接失败；安装目录不在 `PATH` 时只打印提示。
+
 ## 控制目录
 
 ```text
