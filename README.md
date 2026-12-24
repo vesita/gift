@@ -77,6 +77,8 @@ gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force]
 gift [--root <控制目录>] status [项目] [--json]
+gift self bootstrap <控制目录> [--repo <gift源码>] [--name <名>]
+gift self install [--from <gift源码/worktree>] [--bin-dir <目录>]
 ```
 
 ## 保守规则
@@ -133,6 +135,27 @@ gift-tui --root ~/workhub
 - `d`：删除选中的干净工具管理工作树，按 `y` 确认、`n` 取消。
 
 TUI 的状态加载和删除在后台线程执行，不阻塞界面。TUI 不使用 `--force`，不创建分支；需要这些操作时用 CLI。`d` 只会删除项目 `worktree_root` 下、状态干净且不是 bare 的工作树；脏工作树、合并/变基中、外部工作树都会被拒绝。
+
+表现层借鉴 Oh My Posh 的做法：按终端能力选择颜色深度和图标集，用语义色板区分状态，用分段头部汇总项目/工作树/有改动数量，空状态和窄终端单独处理。
+
+- `--color auto|always|never`：默认尊重 `NO_COLOR`，按 `COLORTERM` / `TERM` 判断 truecolor、256 色或 16 色；无颜色时选中项使用反显。
+- `--icons auto|ascii|nerd`：默认 ASCII，设置 `GIFT_TUI_ICONS=nerd` 或 `--icons nerd` 后使用 Nerd Font 图标；ASCII 模式不依赖特殊字体。
+- 窄终端下保持内容可读，不强行塞入图标和完整路径。
+
+## 自举
+
+gift 可以把自身仓库当普通项目来管理：
+
+```bash
+gift self bootstrap ~/gift-hub --repo /path/to/gift-source
+cd ~/gift-hub
+gift worktree add gift feat/example --new
+cd worktrees/gift/feat~example
+cargo test --workspace
+gift self install
+```
+
+`gift self bootstrap` 初始化控制目录并把 gift 源码仓库登记为 adopted 项目，不移动源码。`gift self install` 在 `--from`（默认当前目录）执行 `cargo build --release --locked -p gift-cli -p gift-tui`，把 `gift` 与 `gift-tui` 原子替换到 `--bin-dir`（默认当前可执行文件所在目录）；不会 fetch、push 或自动更新。
 
 ## 开发
 

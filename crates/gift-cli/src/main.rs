@@ -1,5 +1,7 @@
 //! gift 命令行：只做参数组装与展示，所有项目/工作树语义在 gift-core。
 
+mod selfcmd;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -55,6 +57,13 @@ enum Commands {
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
+    },
+
+    /// 自举：登记 gift 自身仓库，或从 worktree 构建安装自身
+    #[command(name = "self")]
+    SelfTool {
+        #[command(subcommand)]
+        command: selfcmd::SelfCmd,
     },
 }
 
@@ -346,6 +355,7 @@ fn run(cli: Cli) -> GiftResult<()> {
                 Ok(())
             }
         }
+        Commands::SelfTool { command } => selfcmd::run(command),
     }
 }
 

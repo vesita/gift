@@ -513,3 +513,49 @@ fn project_migrate_supports_dry_run_then_moves() {
     assert!(!repo.exists());
     assert!(control.join("projects/demo/.git").exists());
 }
+
+#[test]
+fn self_bootstrap_registers_the_gift_repository() {
+    let temp = TempDir::new().expect("临时目录");
+    let control = temp.path().join("gift-hub");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("gift 仓库根");
+
+    gift(&[
+        "self",
+        "bootstrap",
+        control.to_str().expect("UTF-8 路径"),
+        "--repo",
+        repo.to_str().expect("UTF-8 路径"),
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("已初始化自举控制目录"));
+
+    assert!(control.join(".gift/projects.toml").is_file());
+    let list = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "list",
+        "--json",
+    ]);
+    assert_eq!(list[0]["id"], "gift");
+    assert_eq!(list[0]["ownership"], "adopted");
+}
+
+#[test]
+fn self_install_rejects_non_gift_source() {
+    let temp = TempDir::new().expect("临时目录");
+    gift(&[
+        "self",
+        "install",
+        "--from",
+        temp.path().to_str().expect("UTF-8 路径"),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("不是 gift 源码"));
+}

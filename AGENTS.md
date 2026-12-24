@@ -10,6 +10,8 @@
 - 迁移仓库必须保守：拒绝链接工作树、子模块检出、合并/变基中；脏主工作树需显式 `--force`；移动前检查目标不存在，清单写入失败时尝试移回。
 - 项目锁使用 `fcntl` 记录锁加进程内登记；不要改回 `flock`，`git` 子进程在 fork/exec 之间会短暂共享锁描述符。
 - TUI 不使用 `--force`；删除前必须二次确认；长操作放后台线程，不阻塞事件循环。
+- TUI 颜色/图标按终端能力降级：`NO_COLOR`、`COLORTERM`/`TERM`、`GIFT_TUI_ICONS`；默认 ASCII，无颜色时用反显，不依赖 Nerd Font。
+- 自举：gift 管理自己的仓库和工作树；`gift self bootstrap` 只登记源码仓库，不移动；`gift self install` 显式执行 `cargo build --release --locked` 并原子替换二进制，不自动 fetch/push。
 - 测试使用真实临时 Git 仓库；不要用 mock 替代 Git 行为。
 - 提交信息：`type(scope): 中文标题`，空行后写正文；不要自动 push。
 
