@@ -14,6 +14,7 @@
 - 工作树路径直接使用分支名并保留 `/` 目录层级（`feat/login` → `worktrees/<项目>/feat/login`）；不要再引入 `~` 转译；分支名与现有工作树路径不能互为前缀；旧路径用 `gift worktree rehome` 迁移，子模块工作树也要同步修复。
 - `worktree rehome` 只允许处理 `managed` 工作树，绝不能移动外部工作树。
 - 项目组和任务是清单里的逻辑关系，不移动项目或保存 Git 运行态缓存；`task discover` 只读，`task adopt/attach` 只关联 managed 工作树；`task create` 按各项目 Gitflow 前缀创建分支和工作树，失败时回滚本次创建项；`task archive/remove` 不删除工作树或分支。
+- `here`/`context`/`jump` 只读，不修改仓库；`worktree ensure` 必须幂等并复用已有 managed 工作树，主检出或外部工作树占用分支时拒绝；`task check` 只报告收尾条件，不自动清理或修复。
 - 项目锁使用 `fcntl` 记录锁加进程内登记；不要改回 `flock`，`git` 子进程在 fork/exec 之间会短暂共享锁描述符。
 - TUI 不使用 `--force`；删除前必须二次确认；长操作放后台线程，不阻塞事件循环。
 - TUI 颜色/图标按终端能力降级：`NO_COLOR`、`COLORTERM`/`TERM`、`GIFT_TUI_ICONS`；默认 ASCII，无颜色时用反显，不依赖 Nerd Font。

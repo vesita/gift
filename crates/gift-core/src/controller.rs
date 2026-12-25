@@ -11,11 +11,12 @@ use rustix::fs::{FlockOperation, fcntl_lock};
 use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
-    BranchCandidate, ChangeSummary, DirectoryEntry, DirectoryOptions, DirectorySummary,
-    DoctorCheck, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, GroupEntry,
-    GroupSummary, InitResult, MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry,
-    ProjectOptions, ProjectStatus, ProjectSummary, STATE_DIR, TaskCandidate, TaskCandidateProject,
-    TaskEntry, TaskStatus, TaskSummary, TaskWorktree, TaskWorktreeStatus, Workflow,
+    BranchCandidate, ChangeSummary, CurrentLocation, DirectoryEntry, DirectoryOptions,
+    DirectorySummary, DoctorCheck, DoctorReport, DoctorStatus, EnsureResult, FlowDiagnosis,
+    FlowKind, FlowResult, GroupEntry, GroupSummary, InitResult, MANIFEST_NAME, Manifest,
+    MigrateResult, Ownership, ProjectEntry, ProjectOptions, ProjectStatus, ProjectSummary,
+    STATE_DIR, TaskCandidate, TaskCandidateProject, TaskCheck, TaskCheckWorktree, TaskEntry,
+    TaskStatus, TaskSummary, TaskWorktree, TaskWorktreeStatus, Workflow, WorkspaceContext,
     WorktreeAddOptions, WorktreeInfo, WorktreeMove, valid_project_id,
 };
 use crate::repo;
@@ -590,6 +591,227 @@ impl Controller {
             .into_iter()
             .map(|task| self.status_for_task(task))
             .collect())
+    }
+
+    /// 识别当前目录属于哪个项目、工作树和任务；目录可位于工作树内部。
+    pub fn locate(&self, path: &Path) -> GiftResult<Option<CurrentLocation>> {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let manifest = self.reload_manifest()?;
+        let mut best: Option<(usize, CurrentLocation)> = None;
+        for (id, entry) in &manifest.projects {
+            let project = project_from_entry(&self.root, id, entry)?;
+            let Ok(rows) = self.worktree_topology(&project) else {
+                continue;
+            };
+            for row in rows {
+                if !is_within(&row.path, &path) {
+                    continue;
+                }
+                let depth = row.path.components().count();
+                if best
+                    .as_ref()
+                    .is_some_and(|(best_depth, _)| *best_depth >= depth)
+                {
+                    continue;
+                }
+                let task = if row.primary {
+                    None
+                } else {
+                    row.branch.as_ref().and_then(|branch| {
+                        manifest.tasks.iter().find_map(|(task_id, task)| {
+                            task.worktrees
+                                .iter()
+                                .any(|relation| {
+                                    relation.project == *id && relation.branch == *branch
+                                })
+                                .then(|| task_id.clone())
+                        })
+                    })
+                };
+                let groups = manifest
+                    .groups
+                    .iter()
+                    .filter(|(_, group)| group.projects.iter().any(|project| project == id))
+                    .map(|(group_id, _)| group_id.clone())
+                    .collect();
+                let location = CurrentLocation {
+                    project: id.clone(),
+                    path: row.path.clone(),
+                    branch: row.branch.clone(),
+                    primary: row.primary,
+                    managed: row.managed,
+                    task,
+                    groups,
+                };
+                best = Some((depth, location));
+            }
+        }
+        Ok(best.map(|(_, location)| location))
+    }
+
+    /// 返回工作区清单和当前目录上下文，供人和自动化调用方使用。
+    pub fn context(&self, cwd: &Path) -> GiftResult<WorkspaceContext> {
+        let manifest = self.reload_manifest()?;
+        let projects = manifest
+            .projects
+            .iter()
+            .map(|(id, entry)| project_from_entry(&self.root, id, entry).map(|p| p.summary()))
+            .collect::<GiftResult<Vec<_>>>()?;
+        let groups = manifest
+            .groups
+            .into_iter()
+            .map(|(id, entry)| group_summary(id, &entry))
+            .collect();
+        let tasks = manifest
+            .tasks
+            .into_iter()
+            .map(|(id, entry)| task_summary(id, &entry))
+            .collect();
+        Ok(WorkspaceContext {
+            root: self.root.clone(),
+            current: self.locate(cwd)?,
+            projects,
+            groups,
+            tasks,
+        })
+    }
+
+    /// 返回任务中某个项目的工作树路径；未指定项目时必须只有一个关联。
+    pub fn task_worktree_path(&self, task_id: &str, project: Option<&str>) -> GiftResult<PathBuf> {
+        let task = self.task(task_id)?;
+        let relation = match project {
+            Some(project) => task
+                .worktrees
+                .iter()
+                .find(|row| row.project == project)
+                .ok_or_else(|| {
+                    GiftError::WorktreeNotFound(project.to_string(), task_id.to_string())
+                })?,
+            None => {
+                if task.worktrees.len() != 1 {
+                    let projects = task
+                        .worktrees
+                        .iter()
+                        .map(|row| row.project.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    return Err(GiftError::Other(format!(
+                        "任务 {task_id} 关联了多个项目（{projects}）；请指定项目，例如 `gift jump {task_id} <项目>`"
+                    )));
+                }
+                &task.worktrees[0]
+            }
+        };
+        let project = self.project(&relation.project)?;
+        let row = self
+            .worktree_topology(&project)?
+            .into_iter()
+            .find(|row| row.branch.as_deref() == Some(relation.branch.as_str()) && !row.primary)
+            .ok_or_else(|| {
+                GiftError::WorktreeNotFound(relation.project.clone(), relation.branch.clone())
+            })?;
+        if !row.path.exists() {
+            return Err(GiftError::WorktreeNotFound(
+                relation.project.clone(),
+                relation.branch.clone(),
+            ));
+        }
+        Ok(row.path)
+    }
+
+    /// 检查任务是否具备收尾条件：工作树存在、受管理、干净且无进行中的 Git 操作。
+    pub fn task_check(&self, id: &str) -> GiftResult<TaskCheck> {
+        let task = self.task(id)?;
+        let mut rows = Vec::new();
+        let mut warnings = Vec::new();
+        for relation in &task.worktrees {
+            let mut row = TaskCheckWorktree {
+                project: relation.project.clone(),
+                branch: relation.branch.clone(),
+                path: None,
+                exists: false,
+                managed: false,
+                dirty: None,
+                conflicted: 0,
+                operation_in_progress: false,
+                upstream: None,
+                ahead: None,
+                behind: None,
+                error: None,
+            };
+            match self.list_worktrees(&relation.project) {
+                Ok(worktrees) => match worktrees.into_iter().find(|candidate| {
+                    candidate.branch.as_deref() == Some(relation.branch.as_str())
+                        && !candidate.primary
+                }) {
+                    Some(found) => {
+                        row.path = Some(found.path.clone());
+                        row.exists = found.path.exists();
+                        row.managed = found.managed;
+                        row.dirty = found.dirty;
+                        row.conflicted = found
+                            .changes
+                            .as_ref()
+                            .map(|changes| changes.conflicted)
+                            .unwrap_or(0);
+                        row.operation_in_progress = found.operation_in_progress;
+                        row.upstream = found.upstream.clone();
+                        row.ahead = found.ahead;
+                        row.behind = found.behind;
+                        if !row.exists {
+                            warnings.push(format!(
+                                "{} / {} 的工作树不存在",
+                                relation.project, relation.branch
+                            ));
+                        } else if !row.managed {
+                            warnings.push(format!(
+                                "{} / {} 的工作树不在工具管理范围内",
+                                relation.project, relation.branch
+                            ));
+                        }
+                        if row.dirty == Some(true) {
+                            warnings.push(format!(
+                                "{} / {} 有未提交改动",
+                                relation.project, relation.branch
+                            ));
+                        }
+                        if row.conflicted > 0 {
+                            warnings.push(format!(
+                                "{} / {} 有 {} 个冲突文件",
+                                relation.project, relation.branch, row.conflicted
+                            ));
+                        }
+                        if row.operation_in_progress {
+                            warnings.push(format!(
+                                "{} / {} 有进行中的 Git 操作",
+                                relation.project, relation.branch
+                            ));
+                        }
+                    }
+                    None => {
+                        row.error = Some("未找到对应工作树".to_string());
+                        warnings.push(format!(
+                            "{} / {} 的工作树不存在",
+                            relation.project, relation.branch
+                        ));
+                    }
+                },
+                Err(error) => {
+                    row.error = Some(error.to_string());
+                    warnings.push(format!(
+                        "{} / {} 状态读取失败：{error}",
+                        relation.project, relation.branch
+                    ));
+                }
+            }
+            rows.push(row);
+        }
+        Ok(TaskCheck {
+            task,
+            ok: warnings.is_empty(),
+            worktrees: rows,
+            warnings,
+        })
     }
 
     fn status_for_task(&self, task: TaskSummary) -> TaskStatus {
@@ -1647,6 +1869,15 @@ impl Controller {
         options: &WorktreeAddOptions,
     ) -> GiftResult<WorktreeInfo> {
         let _lock = self.lock_project(id)?;
+        self.worktree_add_locked(id, branch, options)
+    }
+
+    fn worktree_add_locked(
+        &self,
+        id: &str,
+        branch: &str,
+        options: &WorktreeAddOptions,
+    ) -> GiftResult<WorktreeInfo> {
         let project = self.project(id)?;
         repo::validate_branch(&project.path, branch)?;
         let exists = repo::local_branch_exists(&project.path, branch)?;
@@ -1717,7 +1948,7 @@ impl Controller {
         git::run_ok_owned(&project.path, &args)?;
 
         let after = self.worktree_topology(&project)?;
-        let result = after
+        after
             .into_iter()
             .find(|row| path_eq(&row.path, &destination) || row.branch.as_deref() == Some(branch))
             .ok_or_else(|| {
@@ -1726,9 +1957,60 @@ impl Controller {
             .map(|mut row| {
                 Self::enrich_worktree(&mut row);
                 row
+            })
+    }
+
+    /// 幂等确保工作树存在：已有 managed 工作树直接返回，否则创建。
+    ///
+    /// 分支已存在但尚无工作树时只创建工作树；分支不存在时按 `--from` 或项目默认分支
+    /// 新建分支。外部工作树和主检出占用分支时拒绝，不覆盖已有目录。
+    pub fn ensure_worktree(
+        &self,
+        id: &str,
+        branch: &str,
+        from: Option<&str>,
+    ) -> GiftResult<EnsureResult> {
+        let _lock = self.lock_project(id)?;
+        let project = self.project(id)?;
+        repo::validate_branch(&project.path, branch)?;
+        let worktrees = self.worktree_topology(&project)?;
+        if let Some(mut row) = worktrees
+            .iter()
+            .find(|row| row.branch.as_deref() == Some(branch))
+            .cloned()
+        {
+            if row.primary {
+                return Err(GiftError::BranchAlreadyCheckedOut {
+                    branch: branch.to_string(),
+                    path: row.path,
+                });
+            }
+            if !row.managed {
+                return Err(GiftError::WorktreeNotManaged(row.path));
+            }
+            Self::enrich_worktree(&mut row);
+            return Ok(EnsureResult {
+                created: false,
+                worktree: row,
             });
-        drop(_lock);
-        result
+        }
+        let exists = repo::local_branch_exists(&project.path, branch)?;
+        let options = if exists {
+            WorktreeAddOptions {
+                new_branch: false,
+                from: None,
+            }
+        } else {
+            WorktreeAddOptions {
+                new_branch: true,
+                from: from.map(str::to_string),
+            }
+        };
+        let worktree = self.worktree_add_locked(id, branch, &options)?;
+        Ok(EnsureResult {
+            created: true,
+            worktree,
+        })
     }
 
     /// 把工具管理的工作树移动到与分支名一致的路径。

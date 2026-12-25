@@ -11,6 +11,9 @@ pub enum GiftError {
     #[error("未找到控制目录：{0} 下没有 .gift/projects.toml；先运行 `gift init` 初始化")]
     NotInitialized(PathBuf),
 
+    #[error("当前目录不在任何已登记项目或工作树内：{0}")]
+    NotInsideProject(PathBuf),
+
     #[error("控制目录已初始化：{0}")]
     AlreadyInitialized(PathBuf),
 

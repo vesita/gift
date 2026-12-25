@@ -4,6 +4,10 @@
 
 ### 新增
 
+- 新增只读 `gift here`/`gift context` 和 `gift jump` 任务跳转；Shell 集成支持 `gift jump` 及 `gift ls`、`gift st`、`gift tasks` 简写。
+- 新增幂等 `gift worktree ensure`：复用已有 managed 工作树，分支存在但工作树缺失时补齐，不覆盖外部或主检出占用。
+- 新增 `gift task check`：只读检查任务工作树存在性、managed 归属、未提交改动、冲突和进行中操作，未通过时退出码为 `1`。
+
 - 清单支持项目组（`groups`）和跨仓库任务（`tasks`）；新增 `gift group add/list/show/remove` 与 `gift task discover/create/adopt/attach/list/show/status/archive/remove`。任务关联保存项目、分支和说明，工作树状态实时读取 Git；`task create` 支持失败回滚，任务归档/移除不删除工作树或分支。
 - 被项目组或任务引用的项目会拒绝 `project remove`，避免清单留下悬空引用。
 

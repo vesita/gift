@@ -2022,3 +2022,109 @@ fn project_remove_refuses_group_or_task_references() {
         .expect("引用解除后可以移除登记");
     assert!(repo.is_dir());
 }
+
+#[test]
+fn ensure_worktree_is_idempotent_and_reuses_existing_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "one", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let first = control
+        .ensure_worktree("one", "feat/new", None)
+        .expect("首次确保工作树");
+    assert!(first.created);
+    let second = control
+        .ensure_worktree("one", "feat/new", Some("develop"))
+        .expect("重复确保工作树");
+    assert!(!second.created);
+    assert_eq!(first.worktree.path, second.worktree.path);
+
+    git(&repo, &["branch", "feat/existing"]);
+    let existing = control
+        .ensure_worktree("one", "feat/existing", None)
+        .expect("为已有分支创建缺失工作树");
+    assert!(existing.created);
+    assert!(existing.worktree.path.is_dir());
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat/existing"]),
+        git(&repo, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn locate_context_and_task_path_identify_worktree_and_task() {
+    let temp = TempDir::new().expect("临时目录");
+    let one = make_repo(temp.path(), "one", "main");
+    let two = make_repo(temp.path(), "two", "main");
+    let mut control = init_control(&temp);
+    for repo in [&one, &two] {
+        control
+            .add_project(repo, ProjectOptions::default())
+            .expect("登记项目");
+    }
+    control
+        .add_group("product", None, vec!["one".to_string(), "two".to_string()])
+        .expect("登记项目组");
+    let task = control
+        .create_task(
+            "login",
+            None,
+            vec!["one".to_string(), "two".to_string()],
+            FlowKind::Feature,
+        )
+        .expect("创建任务");
+    let path = task
+        .worktrees
+        .iter()
+        .find(|row| row.project == "one")
+        .map(|row| control.root().join("worktrees/one").join(&row.branch))
+        .expect("项目一关系");
+    let nested = path.join("src");
+    fs::create_dir_all(&nested).expect("创建嵌套目录");
+    let location = control.locate(&nested).expect("定位").expect("当前位置");
+    assert_eq!(location.project, "one");
+    assert_eq!(location.branch.as_deref(), Some("feature/login"));
+    assert_eq!(location.task.as_deref(), Some("login"));
+    assert_eq!(location.groups, vec!["product"]);
+
+    let primary = control.locate(&one).expect("定位主检出").expect("主检出");
+    assert!(primary.primary);
+    assert!(primary.task.is_none());
+    let context = control.context(&nested).expect("上下文");
+    assert_eq!(context.current.expect("当前上下文").project, "one");
+    assert_eq!(context.groups.len(), 1);
+    assert_eq!(context.tasks.len(), 1);
+    let jump = control
+        .task_worktree_path("login", Some("two"))
+        .expect("任务路径");
+    assert!(jump.ends_with("worktrees/two/feature/login"));
+}
+
+#[test]
+fn task_check_reports_dirty_worktree_until_cleaned() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "one", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    control
+        .create_task("login", None, vec!["one".to_string()], FlowKind::Feature)
+        .expect("创建任务");
+    let clean = control.task_check("login").expect("检查干净任务");
+    assert!(clean.ok);
+    let path = clean.worktrees[0].path.clone().expect("工作树路径");
+    write(&path.join("dirty.txt"), "dirty\n");
+    let dirty = control.task_check("login").expect("检查脏任务");
+    assert!(!dirty.ok);
+    assert!(
+        dirty
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("未提交"))
+    );
+    fs::remove_file(path.join("dirty.txt")).expect("清理测试文件");
+    assert!(control.task_check("login").expect("再次检查").ok);
+}

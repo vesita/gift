@@ -8,10 +8,10 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use gift_core::{
-    Controller, DirectoryOptions, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, GiftError,
-    GiftResult, GroupSummary, MigrateResult, Ownership, ProjectOptions, ProjectStatus,
-    ProjectSummary, TaskCandidate, TaskStatus, TaskSummary, Workflow, WorktreeAddOptions,
-    WorktreeInfo, find_root,
+    Controller, CurrentLocation, DirectoryOptions, DoctorReport, DoctorStatus, FlowDiagnosis,
+    FlowKind, GiftError, GiftResult, GroupSummary, MigrateResult, Ownership, ProjectOptions,
+    ProjectStatus, ProjectSummary, TaskCandidate, TaskCheck, TaskStatus, TaskSummary, Workflow,
+    WorkspaceContext, WorktreeAddOptions, WorktreeInfo, find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -45,6 +45,7 @@ enum Commands {
     },
 
     /// 登记、查看或移除项目
+    #[command(alias = "p")]
     Project {
         #[command(subcommand)]
         command: ProjectCmd,
@@ -58,18 +59,21 @@ enum Commands {
     },
 
     /// 登记、查看或移除项目组
+    #[command(alias = "g")]
     Group {
         #[command(subcommand)]
         command: GroupCmd,
     },
 
     /// 发现、创建、关联和查看跨仓库任务
+    #[command(alias = "t")]
     Task {
         #[command(subcommand)]
         command: TaskCmd,
     },
 
     /// 查看、创建或删除工作树
+    #[command(alias = "wt")]
     Worktree {
         #[command(subcommand)]
         command: WorktreeCmd,
@@ -82,6 +86,7 @@ enum Commands {
     },
 
     /// 查看一个或全部项目的工作树状态
+    #[command(alias = "st")]
     Status {
         /// 只看指定项目
         project: Option<String>,
@@ -92,6 +97,29 @@ enum Commands {
 
     /// 检查控制目录、清单、项目仓库、工作树和锁
     Doctor {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 输出当前目录所属的项目、分支和任务
+    Here {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 输出工作区清单和当前目录上下文
+    Context {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 输出任务中某个项目的工作树路径；Shell 集成会用它跳转
+    Jump {
+        task: String,
+        project: Option<String>,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -204,6 +232,7 @@ enum ProjectCmd {
     },
 
     /// 列出已登记项目
+    #[command(alias = "ls")]
     List {
         /// 以 JSON 输出到标准输出
         #[arg(long)]
@@ -350,6 +379,7 @@ enum GroupCmd {
         json: bool,
     },
     /// 列出项目组
+    #[command(alias = "ls")]
     List {
         #[arg(long)]
         json: bool,
@@ -388,6 +418,7 @@ impl From<FlowKindArg> for FlowKind {
 #[derive(Debug, Subcommand)]
 enum TaskCmd {
     /// 列出任务
+    #[command(alias = "ls")]
     List {
         #[arg(long)]
         json: bool,
@@ -440,6 +471,12 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 检查任务工作树是否具备收尾条件
+    Check {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// 归档任务；保留工作树和分支
     Archive {
         id: String,
@@ -459,6 +496,7 @@ enum TaskCmd {
 #[derive(Debug, Subcommand)]
 enum WorktreeCmd {
     /// 列出项目的工作树
+    #[command(alias = "ls")]
     List {
         project: String,
         /// 以 JSON 输出到标准输出
@@ -474,6 +512,18 @@ enum WorktreeCmd {
         #[arg(long)]
         new: bool,
         /// 新分支的起点；只能和 --new 一起使用
+        #[arg(long)]
+        from: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 幂等确保工作树存在：已有 managed 工作树直接返回，否则创建
+    Ensure {
+        project: String,
+        branch: String,
+        /// 新建分支时的起点；分支已存在时忽略
         #[arg(long)]
         from: Option<String>,
         /// 以 JSON 输出到标准输出
@@ -948,6 +998,19 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
+                TaskCmd::Check { id, json } => {
+                    let check = controller.task_check(&id)?;
+                    if json {
+                        print_json(&check)?;
+                    } else {
+                        print_task_check(&check);
+                    }
+                    if check.ok {
+                        Ok(())
+                    } else {
+                        Err(GiftError::Other(format!("任务 {id} 未通过收尾检查")))
+                    }
+                }
                 TaskCmd::Archive { id, undo, json } => {
                     let task = controller.archive_task(&id, !undo)?;
                     if json {
@@ -1015,6 +1078,29 @@ fn run(cli: Cli) -> GiftResult<()> {
                         println!("已创建工作树: {branch} -> {}", worktree.path.display());
                     }
                     Ok(())
+                }
+                WorktreeCmd::Ensure {
+                    project,
+                    branch,
+                    from,
+                    json,
+                } => {
+                    let result = controller.ensure_worktree(&project, &branch, from.as_deref())?;
+                    if json {
+                        print_json(&result)
+                    } else if result.created {
+                        println!(
+                            "已确保工作树存在: {branch} -> {}",
+                            result.worktree.path.display()
+                        );
+                        Ok(())
+                    } else {
+                        println!(
+                            "工作树已存在: {branch} -> {}",
+                            result.worktree.path.display()
+                        );
+                        Ok(())
+                    }
                 }
                 WorktreeCmd::Remove {
                     project,
@@ -1108,6 +1194,47 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
+            }
+        }
+        Commands::Here { json } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            let cwd = std::env::current_dir().map_err(|e| GiftError::io(".", e))?;
+            let location = controller
+                .locate(&cwd)?
+                .ok_or(GiftError::NotInsideProject(cwd))?;
+            if json {
+                print_json(&location)
+            } else {
+                print_current_location(&location);
+                Ok(())
+            }
+        }
+        Commands::Context { json } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            let cwd = std::env::current_dir().map_err(|e| GiftError::io(".", e))?;
+            let context = controller.context(&cwd)?;
+            if json {
+                print_json(&context)
+            } else {
+                print_context(&context);
+                Ok(())
+            }
+        }
+        Commands::Jump {
+            task,
+            project,
+            json,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            let path = controller.task_worktree_path(&task, project.as_deref())?;
+            if json {
+                print_json(&WorktreePath { path })
+            } else {
+                println!("{}", path.display());
+                Ok(())
             }
         }
         Commands::Status { project, json } => {
@@ -1237,24 +1364,60 @@ fn print_shell_init(shell: Shell) -> GiftResult<()> {
     let script = match shell {
         Shell::Bash | Shell::Zsh => {
             r#"gift() {
-  if [ "${1:-}" = "cd" ]; then
-    shift
-    local dir
-    dir="$(command gift worktree path "$@")" || return $?
-    cd "$dir" || return $?
-  else
-    command gift "$@"
-  fi
+  case "${1:-}" in
+    cd)
+      shift
+      local dir
+      dir="$(command gift worktree path "$@")" || return $?
+      cd "$dir" || return $?
+      ;;
+    jump)
+      shift
+      local dir
+      dir="$(command gift jump "$@")" || return $?
+      cd "$dir" || return $?
+      ;;
+    st)
+      shift
+      command gift status "$@"
+      ;;
+    tasks)
+      shift
+      command gift task list "$@"
+      ;;
+    ls)
+      shift
+      command gift project list "$@"
+      ;;
+    *)
+      command gift "$@"
+      ;;
+  esac
 }"#
         }
         Shell::Fish => {
             r#"function gift
-    if test (count $argv) -gt 0; and test "$argv[1]" = "cd"
-        set -l dir (command gift worktree path $argv[2..-1])
-        or return $status
-        cd $dir
-    else
+    if test (count $argv) -eq 0
         command gift $argv
+        return $status
+    end
+    switch $argv[1]
+        case cd
+            set -l dir (command gift worktree path $argv[2..-1])
+            or return $status
+            cd $dir
+        case jump
+            set -l dir (command gift jump $argv[2..-1])
+            or return $status
+            cd $dir
+        case st
+            command gift status $argv[2..-1]
+        case tasks
+            command gift task list $argv[2..-1]
+        case ls
+            command gift project list $argv[2..-1]
+        case '*'
+            command gift $argv
     end
 end"#
         }
@@ -1428,6 +1591,93 @@ fn print_task_status(status: &TaskStatus) {
         }
     }
     for warning in &status.warnings {
+        println!("警告: {warning}");
+    }
+}
+
+fn print_current_location(location: &CurrentLocation) {
+    println!("项目: {}", location.project);
+    println!(
+        "分支: {}",
+        location.branch.as_deref().unwrap_or("(detached)")
+    );
+    println!("路径: {}", location.path.display());
+    println!(
+        "类型: {}",
+        if location.primary {
+            "主检出"
+        } else if location.managed {
+            "工具管理工作树"
+        } else {
+            "外部工作树"
+        }
+    );
+    if let Some(task) = &location.task {
+        println!("任务: {task}");
+    }
+    if !location.groups.is_empty() {
+        println!("项目组: {}", location.groups.join(", "));
+    }
+}
+
+fn print_context(context: &WorkspaceContext) {
+    println!("工作区: {}", context.root.display());
+    if let Some(current) = &context.current {
+        print_current_location(current);
+    } else {
+        println!("当前目录不在已登记项目或工作树内");
+    }
+    println!("项目: {} 个", context.projects.len());
+    if !context.groups.is_empty() {
+        println!(
+            "项目组: {}",
+            context
+                .groups
+                .iter()
+                .map(|group| group.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !context.tasks.is_empty() {
+        println!(
+            "任务: {}",
+            context
+                .tasks
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
+fn print_task_check(check: &TaskCheck) {
+    println!(
+        "任务收尾检查: {}（{}）",
+        check.task.id,
+        if check.ok { "通过" } else { "未通过" }
+    );
+    for row in &check.worktrees {
+        let state = if !row.exists {
+            "工作树不存在"
+        } else if !row.managed {
+            "外部工作树"
+        } else if row.conflicted > 0 {
+            "有冲突"
+        } else if row.operation_in_progress {
+            "有进行中操作"
+        } else if row.dirty == Some(true) {
+            "有未提交改动"
+        } else {
+            "干净"
+        };
+        println!("  {}\t{}\t{}", row.project, row.branch, state);
+        if let Some(error) = &row.error {
+            println!("    错误: {error}");
+        }
+    }
+    for warning in &check.warnings {
         println!("警告: {warning}");
     }
 }

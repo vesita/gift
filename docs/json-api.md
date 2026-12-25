@@ -37,16 +37,21 @@
 | `gift task create/adopt/attach/archive ... --json` | `TaskSummary` |
 | `gift task list --json` | `TaskSummary[]` |
 | `gift task show/status ... --json` | `TaskStatus` / `TaskStatus[]` |
+| `gift task check <id> --json` | `TaskCheck`（未通过时退出码为 1） |
 | `gift task remove ... --json` | `RemovedTask` |
 | `gift project list --json` | `ProjectSummary[]` |
 | `gift project show <id> --json` | `ProjectStatus[]` |
 | `gift worktree list <id> --json` | `WorktreeInfo[]` |
 | `gift worktree add ... --json` | `WorktreeInfo` |
+| `gift worktree ensure ... --json` | `EnsureResult` |
 | `gift worktree remove ... --json` | `WorktreeInfo`（dry-run 也返回目标工作树） |
 | `gift worktree path ... --json` | `WorktreePath` |
 | `gift worktree rehome <id> --json` | `WorktreeMove[]` |
 | `gift worktree prune ... --json` | `PruneResult` |
 | `gift status [id] --json` | `ProjectStatus[]` |
+| `gift here --json` | `CurrentLocation` |
+| `gift context --json` | `WorkspaceContext` |
+| `gift jump <task> [project] --json` | `WorktreePath` |
 | `gift doctor --json` | `DoctorReport` |
 
 `self bootstrap` / `self install`、`shell init`、`completions` 目前不提供 JSON。
@@ -287,6 +292,8 @@
 - `doctor` 有 `error` 时退出码为 `1`，但仍输出完整 JSON。
 
 `GroupSummary` 包含 `id`、可选 `description`、`projects`。`TaskSummary` 包含 `id`、可选 `description`、`archived` 和 `worktrees[]`（每项为 `project`、`branch`）。`TaskCandidate` 包含 `branch` 和 `projects[]`（`project`、`path`）。`TaskStatus` 包含 `task`、`worktrees[]` 和 `warnings[]`；工作树状态项包含 `project`、`branch`、可选 `path`、`exists`、`managed`、`dirty`、`operation_in_progress` 和可选 `error`。`task discover` 只返回至少两个 managed 项目共享同名分支的候选，不写清单。
+
+`CurrentLocation` 包含 `project`、`path`、可选 `branch`、`primary`、`managed`、可选 `task` 和 `groups`。`WorkspaceContext` 包含 `root`、可选 `current`、`projects`、`groups`、`tasks`。`EnsureResult` 包含 `created` 和 `worktree`；`created=false` 表示复用了已有 managed 工作树。`TaskCheck` 包含 `task`、`ok`、`worktrees[]` 和 `warnings[]`；工作树项包含存在性、managed、脏状态、`conflicted`、进行中操作、上游/ahead/behind 和可选错误。
 
 ## 兼容性
 

@@ -174,15 +174,20 @@ gift [--root <控制目录>] task attach <任务> <项目> --branch <分支> [--
 gift [--root <控制目录>] task list [--json]
 gift [--root <控制目录>] task show <任务> [--json]
 gift [--root <控制目录>] task status [任务] [--json]
+gift [--root <控制目录>] task check <任务> [--json]
 gift [--root <控制目录>] task archive <任务> [--undo] [--json]
 gift [--root <控制目录>] task remove <任务> [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
+gift [--root <控制目录>] worktree ensure <项目> <分支> [--from <起点>] [--json]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
 gift [--root <控制目录>] worktree path <项目> <分支> [--json]
 gift [--root <控制目录>] worktree rehome <项目> [--dry-run] [--json]
 gift [--root <控制目录>] worktree prune <项目> [--dry-run] [--json]
 gift [--root <控制目录>] status [项目] [--json]
+gift [--root <控制目录>] here [--json]
+gift [--root <控制目录>] context [--json]
+gift [--root <控制目录>] jump <任务> [项目] [--json]
 gift [--root <控制目录>] doctor [--json]
 gift shell init <bash|zsh|fish>
 gift completions <shell>
@@ -197,9 +202,25 @@ Shell 集成：
 ```bash
 eval "$(gift shell init bash)"   # zsh 同样可用；fish 用 gift shell init fish | source
 gift cd demo feat/login
+gift jump login demo
 ```
 
 `gift worktree path` 输出绝对路径，适合 `cd "$(gift worktree path ...)"`；`gift cd` 由 `gift shell init` 提供的 shell 函数实现。
+
+Shell 集成还提供 `gift jump <任务> [项目]` 跳转到任务工作树，以及 `gift ls`（项目列表）、`gift st`（状态）、`gift tasks`（任务列表）简写。`gift jump --json` 需要直接调用 `command gift jump ...`，避免被 Shell 函数当作目录切换。
+
+## 上下文与幂等操作
+
+`gift here` 识别当前目录属于哪个项目、工作树、分支、任务和项目组；`gift context` 额外输出项目、项目组和任务清单，适合 AI Agent 在开始或恢复开发前读取：
+
+```bash
+gift here --json
+gift context --json
+```
+
+`gift worktree ensure <项目> <分支> [--from <起点>]` 是幂等的：已有 managed 工作树直接返回 `created: false`；分支已存在但缺少工作树时只创建工作树；分支不存在时按 `--from` 或项目默认分支新建。外部工作树和主检出占用分支时拒绝，不覆盖目录。
+
+`gift task check <任务>` 检查任务中所有工作树是否存在、是否 managed、是否有未提交改动、冲突文件或进行中的 Git 操作。通过时退出码为 `0`，未通过时仍输出完整结果但退出码为 `1`，便于 CI 和 Agent 收尾前判断。
 
 ## 项目组与跨仓库任务
 
@@ -257,6 +278,8 @@ gift task archive payment
 - 用户目录只登记不管理：gift 不创建、不移动、不删除其中的内容；用户目录不能与 `.gift/`、`projects/`、`worktrees/`、项目仓库或工作树重叠，项目也不能登记在用户目录内；
 - 不执行项目脚本；门禁、合并、子模块初始化等流程能力尚未提供；
 - `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；起点可以是本地/远端分支、Tag 或提交，远端分支会解析为 `<remote>/<分支>`；
+- `worktree ensure` 只复用或创建 managed 工作树；已有外部工作树、主检出占用分支或目标路径冲突时拒绝；
+- `task check` 只读检查，不自动清理或修复；`here`/`context`/`jump` 不修改任何仓库或工作树；
 - `worktree remove` 只删除项目 `worktree_root` 下的工作树；主检出、bare、外部工作树不会被视为工具管理；脏工作树、合并/变基/拣选/回退中的工作树拒绝删除，`--force` 只能显式越过未提交改动检查；
 - `worktree remove --dry-run` 只做检查；`worktree prune --dry-run` 只报告将清理的元数据；
 - `worktree rehome` 只把工具管理的工作树移动到与分支名一致的路径，不删除分支，不处理外部工作树；冲突时拒绝，失败时尝试移回；

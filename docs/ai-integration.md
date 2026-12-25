@@ -65,9 +65,14 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 创建跨仓库任务 | `gift --root <root> task create <id> <project...> --json` | `TaskSummary` |
 | 关联已有工作树 | `gift --root <root> task adopt <id> <project...> --branch <branch> --json` | `TaskSummary` |
 | 查询任务状态 | `gift --root <root> task show <id> --json` | `TaskStatus` |
+| 检查任务收尾条件 | `gift --root <root> task check <id> --json` | `TaskCheck` |
 | 归档任务 | `gift --root <root> task archive <id> --json` | `TaskSummary` |
+| 当前目录上下文 | `gift --root <root> here --json` | `CurrentLocation` |
+| 工作区上下文 | `gift --root <root> context --json` | `WorkspaceContext` |
+| 任务工作树路径 | `gift --root <root> jump <task> <project> --json` | `WorktreePath` |
 | 列出工作树 | `gift --root <root> worktree list <id> --json` | `WorktreeInfo[]` |
 | 创建工作树 | `gift --root <root> worktree add <id> <branch> --json` | `WorktreeInfo` |
+| 幂等确保工作树 | `gift --root <root> worktree ensure <id> <branch> [--from <ref>] --json` | `EnsureResult` |
 | 删除工作树 | `gift --root <root> worktree remove <id> <branch> --json` | `WorktreeInfo` |
 | 输出工作树路径 | `gift --root <root> worktree path <id> <branch> --json` | `WorktreePath` |
 | 迁移旧工作树路径 | `gift --root <root> worktree rehome <id> --json` | `WorktreeMove[]` |
@@ -91,6 +96,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `worktree rehome` 只处理 `managed` 工作树，忽略外部工作树；`flow inspect` 只读，不会自动切换集成分支或前缀；
 - `task discover` 只读且只报告跨项目候选；`task adopt/attach` 只关联已有 managed 工作树；`task create` 失败时回滚本次创建的本地工作树和分支；`task archive/remove` 不删除工作树、分支或项目；
 - 被项目组或任务引用的项目不能移除登记；先移除相关引用；
+- `here`/`context` 只读；`task check` 只读并以退出码表示是否通过；`worktree ensure` 只在不存在时创建，复用已有 managed 工作树，外部占用或路径冲突时拒绝；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
 
 ## 错误处理
