@@ -12,9 +12,9 @@ use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
     ChangeSummary, DirectoryEntry, DirectoryOptions, DirectorySummary, DoctorCheck, DoctorReport,
-    DoctorStatus, InitResult, MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry,
-    ProjectOptions, ProjectStatus, ProjectSummary, STATE_DIR, WorktreeAddOptions, WorktreeInfo,
-    WorktreeMove, valid_project_id,
+    DoctorStatus, FlowKind, FlowResult, InitResult, MANIFEST_NAME, Manifest, MigrateResult,
+    Ownership, ProjectEntry, ProjectOptions, ProjectStatus, ProjectSummary, STATE_DIR, Workflow,
+    WorktreeAddOptions, WorktreeInfo, WorktreeMove, valid_project_id,
 };
 use crate::repo;
 
@@ -31,6 +31,8 @@ pub struct Project {
     pub remote: Option<String>,
     pub default_branch: String,
     pub worktree_root: PathBuf,
+    pub workflow: Workflow,
+    pub develop_branch: Option<String>,
 }
 
 impl Project {
@@ -42,6 +44,8 @@ impl Project {
             remote: self.remote.clone(),
             default_branch: self.default_branch.clone(),
             worktree_root: self.worktree_root.clone(),
+            workflow: self.workflow,
+            develop_branch: self.develop_branch.clone(),
         }
     }
 }
@@ -339,12 +343,25 @@ impl Controller {
             None => default_project_id(&info.root),
         };
         ensure_unique(&manifest, &id)?;
+        let (workflow, develop_branch) =
+            normalize_workflow(options.workflow, options.develop_branch.as_deref())?;
+        if let Some(develop) = &develop_branch {
+            repo::validate_branch(&info.root, develop)?;
+            if !branch_exists(&info.root, info.remote.as_deref(), develop)? {
+                return Err(GiftError::GitflowBranchMissing {
+                    project: id.clone(),
+                    branch: develop.clone(),
+                });
+            }
+        }
         let entry = ProjectEntry {
             path: stored_path(&self.root, &info.root),
             ownership: Ownership::Adopted,
             remote: info.remote,
             default_branch: info.default_branch,
             worktree_root: Some(default_worktree_root(&id)),
+            workflow: workflow_entry(workflow),
+            develop_branch,
         };
         manifest.projects.insert(id.clone(), entry);
         manifest.save(&self.manifest_path())?;
@@ -401,6 +418,17 @@ impl Controller {
             options.remote.as_deref(),
             options.default_branch.as_deref(),
         )?;
+        let (workflow, develop_branch) =
+            normalize_workflow(options.workflow, options.develop_branch.as_deref())?;
+        if let Some(develop) = &develop_branch {
+            repo::validate_branch(&clone_path, develop)?;
+            if !branch_exists(&clone_path, info.remote.as_deref(), develop)? {
+                return Err(GiftError::GitflowBranchMissing {
+                    project: id.clone(),
+                    branch: develop.clone(),
+                });
+            }
+        }
         if destination.exists() {
             return Err(GiftError::DestinationExists(destination));
         }
@@ -412,6 +440,8 @@ impl Controller {
             remote: info.remote,
             default_branch: info.default_branch,
             worktree_root: Some(default_worktree_root(&id)),
+            workflow: workflow_entry(workflow),
+            develop_branch,
         };
         manifest.projects.insert(id.clone(), entry);
         if let Err(error) = manifest.save(&self.manifest_path()) {
@@ -426,6 +456,88 @@ impl Controller {
         let project = self.project(&id);
         drop(_lock);
         project
+    }
+
+    /// 设置项目工作流；启用 Gitflow 时要求 develop 分支已存在。
+    pub fn set_project_workflow(
+        &mut self,
+        id: &str,
+        workflow: Workflow,
+        develop_branch: Option<&str>,
+    ) -> GiftResult<Project> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        let entry = manifest
+            .projects
+            .get(id)
+            .cloned()
+            .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
+        let project = project_from_entry(&self.root, id, &entry)?;
+        let requested_develop = if workflow == Workflow::Gitflow {
+            develop_branch.or(entry.develop_branch.as_deref())
+        } else {
+            None
+        };
+        let (workflow, develop_branch) = normalize_workflow(Some(workflow), requested_develop)?;
+        if let Some(develop) = &develop_branch {
+            repo::validate_branch(&project.path, develop)?;
+            if !branch_exists(&project.path, project.remote.as_deref(), develop)? {
+                return Err(GiftError::GitflowBranchMissing {
+                    project: id.to_string(),
+                    branch: develop.clone(),
+                });
+            }
+        }
+        let entry = manifest
+            .projects
+            .get_mut(id)
+            .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
+        entry.workflow = workflow_entry(workflow);
+        entry.develop_branch = develop_branch;
+        manifest.save(&self.manifest_path())?;
+        drop(_lock);
+        self.project(id)
+    }
+
+    /// 按 Gitflow 规则创建 feature/release/hotfix 分支及其工作树。
+    ///
+    /// feature、release 从 develop 开始，hotfix 从生产分支（default_branch）开始；
+    /// 这里只创建分支和工作树，不合并、不 tag、不删除分支。
+    pub fn flow_add(&self, id: &str, kind: FlowKind, name: &str) -> GiftResult<FlowResult> {
+        let project = self.project(id)?;
+        if project.workflow != Workflow::Gitflow {
+            return Err(GiftError::WorkflowNotGitflow(id.to_string()));
+        }
+        let develop = project
+            .develop_branch
+            .clone()
+            .unwrap_or_else(|| "develop".to_string());
+        let base = match kind {
+            FlowKind::Feature | FlowKind::Release => develop,
+            FlowKind::Hotfix => project.default_branch.clone(),
+        };
+        if !branch_exists(&project.path, project.remote.as_deref(), &base)? {
+            return Err(GiftError::GitflowBranchMissing {
+                project: id.to_string(),
+                branch: base,
+            });
+        }
+        let branch = flow_branch_name(&project.path, kind, name)?;
+        let worktree = self.worktree_add(
+            id,
+            &branch,
+            &WorktreeAddOptions {
+                new_branch: true,
+                from: Some(base.clone()),
+            },
+        )?;
+        Ok(FlowResult {
+            project: id.to_string(),
+            kind,
+            branch,
+            base,
+            worktree,
+        })
     }
 
     /// 只移除登记；不删除仓库、不删除分支，也不自动清理工作树。
@@ -976,19 +1088,15 @@ impl Controller {
                 branch: branch.to_string(),
             });
         }
-        if let Some(from) = &options.from {
-            if exists {
-                return Err(GiftError::Other("--from 只能和 --new 一起使用".to_string()));
-            }
-            repo::validate_branch(&project.path, from)?;
-            if !repo::local_branch_exists(&project.path, from)?
-                && !repo::remote_branch_exists(&project.path, project.remote.as_deref(), from)?
-            {
-                return Err(GiftError::BranchNotFound {
-                    branch: from.clone(),
-                });
-            }
+        if options.from.is_some() && !options.new_branch {
+            return Err(GiftError::Other("--from 只能和 --new 一起使用".to_string()));
         }
+        let start_ref = if options.new_branch {
+            let requested = options.from.as_deref().unwrap_or(&project.default_branch);
+            Some(resolve_start_ref(&project, requested)?)
+        } else {
+            None
+        };
 
         let worktrees = self.worktree_topology(&project)?;
         if let Some(row) = worktrees
@@ -1016,14 +1124,10 @@ impl Controller {
             .to_string();
         let mut args: Vec<String> = vec!["worktree".to_string(), "add".to_string()];
         if options.new_branch {
-            let from = options
-                .from
-                .clone()
-                .unwrap_or_else(|| project.default_branch.clone());
             args.push("-b".to_string());
             args.push(branch.to_string());
             args.push(destination_text);
-            args.push(from);
+            args.push(start_ref.expect("新建分支时必有起点"));
         } else {
             args.push(destination_text);
             args.push(branch.to_string());
@@ -1142,6 +1246,21 @@ fn project_from_entry(root: &Path, id: &str, entry: &ProjectEntry) -> GiftResult
         .clone()
         .unwrap_or_else(|| default_worktree_root(id));
     validate_relative(&relative, "worktree_root")?;
+    let workflow = entry.workflow.unwrap_or_default();
+    let develop_branch = match workflow {
+        Workflow::Gitflow => Some(
+            entry
+                .develop_branch
+                .clone()
+                .unwrap_or_else(|| "develop".to_string()),
+        ),
+        Workflow::Trunk => None,
+    };
+    if let Some(develop) = &develop_branch
+        && (develop.is_empty() || develop.starts_with('-'))
+    {
+        return Err(GiftError::InvalidBranch(develop.clone()));
+    }
     Ok(Project {
         id: id.to_string(),
         path,
@@ -1149,6 +1268,8 @@ fn project_from_entry(root: &Path, id: &str, entry: &ProjectEntry) -> GiftResult
         remote: entry.remote.clone(),
         default_branch: entry.default_branch.clone(),
         worktree_root: root.join(relative),
+        workflow,
+        develop_branch,
     })
 }
 
@@ -1682,6 +1803,81 @@ fn ensure_project_location(control_root: &Path, repo_root: &Path) -> GiftResult<
         return Err(GiftError::ControlInsideProject(repo_root.to_path_buf()));
     }
     Ok(())
+}
+
+fn normalize_workflow(
+    workflow: Option<Workflow>,
+    develop_branch: Option<&str>,
+) -> GiftResult<(Workflow, Option<String>)> {
+    let workflow = workflow.unwrap_or_default();
+    match workflow {
+        Workflow::Trunk => {
+            if develop_branch.is_some() {
+                return Err(GiftError::Other(
+                    "develop_branch 只能和 gitflow 工作流一起使用".to_string(),
+                ));
+            }
+            Ok((Workflow::Trunk, None))
+        }
+        Workflow::Gitflow => {
+            let develop = develop_branch.unwrap_or("develop").trim();
+            if develop.is_empty() || develop.starts_with('-') {
+                return Err(GiftError::InvalidBranch(develop.to_string()));
+            }
+            Ok((Workflow::Gitflow, Some(develop.to_string())))
+        }
+    }
+}
+
+fn workflow_entry(workflow: Workflow) -> Option<Workflow> {
+    (workflow == Workflow::Gitflow).then_some(Workflow::Gitflow)
+}
+
+fn branch_exists(repo: &Path, remote: Option<&str>, branch: &str) -> GiftResult<bool> {
+    if repo::local_branch_exists(repo, branch)? {
+        return Ok(true);
+    }
+    if let Some(remote) = remote
+        && repo::remote_branch_exists(repo, Some(remote), branch)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn resolve_start_ref(project: &Project, requested: &str) -> GiftResult<String> {
+    if requested.is_empty() || requested.starts_with('-') {
+        return Err(GiftError::InvalidBranch(requested.to_string()));
+    }
+    if repo::local_branch_exists(&project.path, requested)? {
+        return Ok(requested.to_string());
+    }
+    if let Some(remote) = &project.remote
+        && repo::remote_branch_exists(&project.path, Some(remote), requested)?
+    {
+        return Ok(format!("{remote}/{requested}"));
+    }
+    if repo::commit_exists(&project.path, requested)? {
+        return Ok(requested.to_string());
+    }
+    Err(GiftError::BranchNotFound {
+        branch: requested.to_string(),
+    })
+}
+
+fn flow_branch_name(repo: &Path, kind: FlowKind, name: &str) -> GiftResult<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(GiftError::InvalidBranch(name.to_string()));
+    }
+    let prefix = format!("{}/", kind.prefix());
+    let branch = if name.starts_with(&prefix) {
+        name.to_string()
+    } else {
+        format!("{prefix}{name}")
+    };
+    repo::validate_branch(repo, &branch)?;
+    Ok(branch)
 }
 
 fn validate_project_id(id: &str) -> GiftResult<String> {

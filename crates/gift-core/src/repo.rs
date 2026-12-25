@@ -146,6 +146,19 @@ pub fn remote_branch_exists(repo: &Path, remote: Option<&str>, branch: &str) -> 
     )
 }
 
+/// 判断一个 Git revision（本地/远端分支、tag、提交）是否可解析为提交。
+pub fn commit_exists(repo: &Path, revision: &str) -> GiftResult<bool> {
+    if revision.is_empty() || revision.starts_with('-') {
+        return Ok(false);
+    }
+    let spec = format!("{revision}^{{commit}}");
+    Ok(
+        git::run_readonly(repo, &["rev-parse", "--verify", "--quiet", &spec])?
+            .status
+            .success(),
+    )
+}
+
 pub fn current_branch(repo: &Path) -> Option<String> {
     let output = git::run_readonly(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     if !output.status.success() {

@@ -56,6 +56,9 @@ ownership = "managed"
 remote = "origin"
 default_branch = "main"
 worktree_root = "worktrees/demo"
+# 可选；不写等价于 trunk
+workflow = "gitflow"
+develop_branch = "develop"
 
 [directories.misc]
 path = "misc"
@@ -132,6 +135,15 @@ path = "misc"
 
 删除只移除工作树，不删除分支。`worktree prune` 只处理工具管理范围内的 prunable 元数据；发现外部 prunable 时要求用户直接用 `git worktree prune`。
 
+## Gitflow 工作流
+
+- `workflow` 缺省为 `trunk`；`gitflow` 时生产分支是项目的 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`）；
+- 启用 Gitflow 时要求 `develop` 分支已存在（本地或远端）；切换回 `trunk` 会清空 `develop_branch`；
+- `flow_add` 只负责创建分支和工作树：`feature/*`、`release/*` 从 `develop` 开始，`hotfix/*` 从生产分支开始；
+- 分支名可传短名称或完整前缀名；目标分支已存在时拒绝，不覆盖；
+- `worktree add --from` 解析起点时按「本地分支 → 远端分支 `<remote>/<branch>` → 可解析的 Tag/提交」顺序处理，避免只存在远端的分支无法作为起点；
+- gift 不执行 Gitflow 的 finish：不合并、不 tag、不删除分支、不 fetch/push。合并和回灌 `develop` 必须由用户显式执行。
+
 ## 迁移与克隆
 
 `project clone`：
@@ -173,6 +185,7 @@ path = "misc"
 测试使用真实临时 Git 仓库，不使用 mock 替代 Git 行为。覆盖：
 
 - adopt/clone/migrate、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare、多项目隔离；
+- Gitflow 配置、feature/release/hotfix 基点、远端 develop、flow JSON 输出；
 - 脏工作树、外部工作树、主检出边界；
 - 合并/revert/sequencer 中保护；
 - clone 回滚、失效登记、尾随空格路径；

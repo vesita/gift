@@ -1361,7 +1361,7 @@ fn display_root(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gift_core::{ChangeSummary, ProjectSummary};
+    use gift_core::{ChangeSummary, ProjectSummary, Workflow};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1378,6 +1378,8 @@ mod tests {
                 remote: None,
                 default_branch: "main".into(),
                 worktree_root: PathBuf::from("/tmp/worktrees/demo"),
+                workflow: Workflow::Trunk,
+                develop_branch: None,
             },
             worktrees: vec![WorktreeInfo {
                 path: PathBuf::from("/tmp/worktrees/demo/feat/x"),

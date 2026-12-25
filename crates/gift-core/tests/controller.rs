@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gift_core::{
-    Controller, DirectoryOptions, DoctorStatus, GiftError, Ownership, ProjectOptions,
-    WorktreeAddOptions,
+    Controller, DirectoryOptions, DoctorStatus, FlowKind, GiftError, Ownership, ProjectOptions,
+    Workflow, WorktreeAddOptions,
 };
 use tempfile::TempDir;
 
@@ -145,6 +145,179 @@ fn clone_project_is_managed_and_detects_origin_default_branch() {
     assert_eq!(project.remote.as_deref(), Some("origin"));
     assert!(project.path.starts_with(control.root().join("projects")));
     assert!(project.path.join(".git").exists());
+}
+
+#[test]
+fn gitflow_flow_creates_feature_release_hotfix_from_expected_bases() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "develop"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let project = control
+        .set_project_workflow("product", Workflow::Gitflow, Some("develop"))
+        .expect("启用 Gitflow");
+    assert_eq!(project.workflow, Workflow::Gitflow);
+    assert_eq!(project.develop_branch.as_deref(), Some("develop"));
+
+    let feature = control
+        .flow_add("product", FlowKind::Feature, "login")
+        .expect("创建 feature");
+    assert_eq!(feature.branch, "feature/login");
+    assert_eq!(feature.base, "develop");
+    assert_eq!(feature.worktree.branch.as_deref(), Some("feature/login"));
+    assert!(
+        feature
+            .worktree
+            .path
+            .ends_with("worktrees/product/feature~login")
+    );
+    assert_eq!(
+        git(&repo, &["rev-parse", "feature/login"]),
+        git(&repo, &["rev-parse", "develop"])
+    );
+
+    let release = control
+        .flow_add("product", FlowKind::Release, "release/1.2.0")
+        .expect("创建 release");
+    assert_eq!(release.branch, "release/1.2.0");
+    assert_eq!(release.base, "develop");
+
+    let hotfix = control
+        .flow_add("product", FlowKind::Hotfix, "1.2.1")
+        .expect("创建 hotfix");
+    assert_eq!(hotfix.branch, "hotfix/1.2.1");
+    assert_eq!(hotfix.base, "main");
+    assert_eq!(
+        git(&repo, &["rev-parse", "hotfix/1.2.1"]),
+        git(&repo, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn gitflow_requires_develop_and_enabled_workflow() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let other = make_repo(temp.path(), "other", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let error = control
+        .set_project_workflow("product", Workflow::Gitflow, Some("develop"))
+        .expect_err("缺少 develop 时应失败");
+    assert!(matches!(error, GiftError::GitflowBranchMissing { .. }));
+    assert_eq!(
+        control.project("product").expect("项目").workflow,
+        Workflow::Trunk
+    );
+
+    let error = control
+        .flow_add("product", FlowKind::Feature, "login")
+        .expect_err("未启用 Gitflow 时应失败");
+    assert!(matches!(error, GiftError::WorkflowNotGitflow(_)));
+
+    let error = control
+        .add_project(
+            &other,
+            ProjectOptions {
+                workflow: Some(Workflow::Gitflow),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect_err("登记时缺少 develop 应失败");
+    assert!(matches!(error, GiftError::GitflowBranchMissing { .. }));
+    let error = control
+        .add_project(
+            &other,
+            ProjectOptions {
+                develop_branch: Some("develop".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect_err("develop 分支只能用于 Gitflow");
+    assert!(matches!(error, GiftError::Other(_)));
+    assert!(
+        control
+            .projects()
+            .expect("项目列表")
+            .iter()
+            .all(|project| project.id != "other")
+    );
+}
+
+#[test]
+fn gitflow_feature_can_start_from_remote_only_develop() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    git(&upstream, &["branch", "develop"]);
+    git(&upstream, &["switch", "develop"]);
+    write(&upstream.join("develop.txt"), "develop\n");
+    git(&upstream, &["add", "develop.txt"]);
+    git(&upstream, &["commit", "-qm", "chore: develop"]);
+    git(&upstream, &["switch", "main"]);
+    let repo = temp.path().join("clone");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().expect("UTF-8 路径"),
+            repo.to_str().expect("UTF-8 路径"),
+        ],
+    );
+    assert_eq!(git(&repo, &["branch", "--list", "develop"]), "");
+
+    let mut control = init_control(&temp);
+    control
+        .add_project(
+            &repo,
+            ProjectOptions {
+                name: Some("product".to_owned()),
+                workflow: Some(Workflow::Gitflow),
+                develop_branch: Some("develop".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("应从远端 develop 识别 Gitflow");
+    let feature = control
+        .flow_add("product", FlowKind::Feature, "login")
+        .expect("应从远端 develop 创建 feature");
+    assert_eq!(feature.branch, "feature/login");
+    assert_eq!(
+        git(&repo, &["rev-parse", "feature/login"]),
+        git(&repo, &["rev-parse", "origin/develop"])
+    );
+}
+
+#[test]
+fn clone_can_enable_gitflow_and_workflow_can_be_disabled() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    git(&upstream, &["branch", "develop"]);
+    let mut control = init_control(&temp);
+    let project = control
+        .clone_project(
+            upstream.to_str().expect("UTF-8 路径"),
+            ProjectOptions {
+                name: Some("cloned".to_owned()),
+                workflow: Some(Workflow::Gitflow),
+                develop_branch: Some("develop".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("clone 时应能启用 Gitflow");
+    assert_eq!(project.workflow, Workflow::Gitflow);
+    assert_eq!(project.develop_branch.as_deref(), Some("develop"));
+
+    let project = control
+        .set_project_workflow("cloned", Workflow::Trunk, None)
+        .expect("应能关闭 Gitflow");
+    assert_eq!(project.workflow, Workflow::Trunk);
+    assert!(project.develop_branch.is_none());
 }
 
 #[test]

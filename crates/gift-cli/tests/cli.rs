@@ -641,6 +641,80 @@ fn dir_commands_register_list_and_remove_without_touching_content() {
 }
 
 #[test]
+fn gitflow_workflow_and_flow_commands_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "develop"]);
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    let project = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "workflow",
+        "demo",
+        "gitflow",
+        "--develop-branch",
+        "develop",
+        "--json",
+    ]);
+    assert_eq!(project["workflow"], "gitflow");
+    assert_eq!(project["develop_branch"], "develop");
+
+    let feature = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "flow",
+        "feature",
+        "demo",
+        "login",
+        "--json",
+    ]);
+    assert_eq!(feature["kind"], "feature");
+    assert_eq!(feature["branch"], "feature/login");
+    assert_eq!(feature["base"], "develop");
+    assert!(control.join("worktrees/demo/feature~login").is_dir());
+
+    let release = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "flow",
+        "release",
+        "demo",
+        "1.2.0",
+        "--json",
+    ]);
+    assert_eq!(release["branch"], "release/1.2.0");
+    assert_eq!(release["base"], "develop");
+
+    let hotfix = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "flow",
+        "hotfix",
+        "demo",
+        "1.2.1",
+        "--json",
+    ]);
+    assert_eq!(hotfix["branch"], "hotfix/1.2.1");
+    assert_eq!(hotfix["base"], "main");
+}
+
+#[test]
 fn self_bootstrap_registers_the_gift_repository() {
     let temp = TempDir::new().expect("临时目录");
     let control = temp.path().join("gift-hub");

@@ -53,6 +53,14 @@ pub enum GiftError {
     #[error("分支 {branch} 不存在；要新建请显式使用 --new")]
     BranchNotFound { branch: String },
 
+    #[error(
+        "项目 {0} 未启用 Gitflow 工作流；先运行 `gift project workflow {0} gitflow --develop-branch develop`"
+    )]
+    WorkflowNotGitflow(String),
+
+    #[error("项目 {project} 的 Gitflow 分支 {branch} 不存在；先创建或拉取该分支")]
+    GitflowBranchMissing { project: String, branch: String },
+
     #[error("分支 {branch} 已存在；去掉 --new 以使用已有分支")]
     BranchExists { branch: String },
 

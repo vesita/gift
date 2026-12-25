@@ -29,6 +29,29 @@ impl Ownership {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workflow {
+    /// 不要求特定分支模型；新分支默认从项目默认分支开始。
+    #[default]
+    Trunk,
+    /// Gitflow：feature/release 从 develop 开始，hotfix 从生产分支开始。
+    Gitflow,
+}
+
+impl Workflow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trunk => "trunk",
+            Self::Gitflow => "gitflow",
+        }
+    }
+
+    pub fn is_trunk(&self) -> bool {
+        *self == Self::Trunk
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectEntry {
@@ -40,6 +63,10 @@ pub struct ProjectEntry {
     pub default_branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Workflow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub develop_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +177,41 @@ pub struct ProjectSummary {
     pub remote: Option<String>,
     pub default_branch: String,
     pub worktree_root: PathBuf,
+    #[serde(skip_serializing_if = "Workflow::is_trunk")]
+    pub workflow: Workflow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub develop_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowKind {
+    Feature,
+    Release,
+    Hotfix,
+}
+
+impl FlowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Release => "release",
+            Self::Hotfix => "hotfix",
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowResult {
+    pub project: String,
+    pub kind: FlowKind,
+    pub branch: String,
+    pub base: String,
+    pub worktree: WorktreeInfo,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -275,6 +337,8 @@ pub struct ProjectOptions {
     pub name: Option<String>,
     pub remote: Option<String>,
     pub default_branch: Option<String>,
+    pub workflow: Option<Workflow>,
+    pub develop_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
