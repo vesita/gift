@@ -1846,11 +1846,11 @@ fn group_registration_validates_projects_and_removes_only_metadata() {
     let group = control
         .add_group(
             "product",
-            Some(" Product 产品 ".to_string()),
+            Some(" 产品组 ".to_string()),
             vec!["one".to_string(), "two".to_string()],
         )
         .expect("登记项目组");
-    assert_eq!(group.description.as_deref(), Some("Product 产品"));
+    assert_eq!(group.description.as_deref(), Some("产品组"));
     assert_eq!(group.projects, vec!["one", "two"]);
     assert!(matches!(
         control.add_group("product", None, vec!["one".to_string()]),
