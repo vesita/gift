@@ -123,7 +123,9 @@ gift flow hotfix demo 1.2.1        # main/master -> hotfix/1.2.1
 ```
 
 - `feature` 和 `release` 从 `develop` 开始，`hotfix` 从生产分支开始；
-- 短名称会自动加 `<类型>/` 前缀，也可以直接传完整的 `feature/login`、`release/1.2.0`、`hotfix/1.2.1`；
+- 短名称会自动加项目配置的前缀；默认是 `feature/`、`release/`、`hotfix/`，例如 `project add ... --feature-prefix feat/` 后，`gift flow feature demo login` 创建 `feat/login`，直接传 `feat/login` 也不会重复加前缀；
+- 前缀可通过 `project add/clone/workflow --feature-prefix`、`--release-prefix`、`--hotfix-prefix` 设置，必须以 `/` 结尾；
+- `gift flow inspect <项目>` 只读检查配置、生产/集成分支和候选 `dev`/`develop`/`development` 分支，提示基点差异；
 - 基分支可以只在远端存在，gift 会解析为 `origin/<分支>`；
 - 工作树仍放在 `worktrees/<项目>/`，分支里的 `/` 保留为目录层级，例如 `feature/login` → `worktrees/demo/feature/login`；
 - gift **只创建分支和工作树**，不合并、不 tag、不删除分支。Feature 合回 develop、Release/Hotfix 合回 main 并回灌 develop，仍用显式 Git 命令完成，完整示例见 [Gitflow 工作流](docs/gitflow.md)；
@@ -140,14 +142,16 @@ default_branch = "main"
 worktree_root = "worktrees/demo"
 workflow = "gitflow"
 develop_branch = "develop"
+feature_prefix = "feat/" # 可选，缺省 feature/
 ```
 
 ## 命令
 
 ```text
 gift init [目录] [--json]
-gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--move] [--json]
-gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--json]
+gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--feature-prefix <前缀>] [--release-prefix <前缀>] [--hotfix-prefix <前缀>] [--move] [--json]
+gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--feature-prefix <前缀>] [--release-prefix <前缀>] [--hotfix-prefix <前缀>] [--json]
+gift [--root <控制目录>] flow inspect <项目> [--json]
 gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run] [--json]
 gift [--root <控制目录>] project workflow <项目> <trunk|gitflow> [--develop-branch <分支>] [--json]
 gift [--root <控制目录>] project list [--json]

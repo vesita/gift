@@ -57,10 +57,12 @@ default_branch = "main"
 worktree_root = "worktrees/demo"
 workflow = "gitflow"
 develop_branch = "develop"
+feature_prefix = "feat/"
 ```
 
 - `workflow` 缺省为 `gitflow`；显式写 `trunk` 才退出；
 - `develop_branch` 缺省为 `develop`，只在 `workflow = "gitflow"` 时生效；
+- `feature_prefix`、`release_prefix`、`hotfix_prefix` 分别缺省为 `feature/`、`release/`、`hotfix/`；必须以 `/` 结尾，可用 `gift project add/clone/workflow` 对应参数设置；`feat/login` 这类完整名称不会重复加前缀；
 - 生产分支就是 `default_branch`，不另设字段。
 
 ## 创建分支和工作树
@@ -75,9 +77,9 @@ gift flow hotfix demo 1.2.1
 
 | 命令 | 分支 | 起点 |
 |---|---|---|
-| `gift flow feature <项目> <名称>` | `feature/<名称>` | `develop` |
-| `gift flow release <项目> <版本>` | `release/<版本>` | `develop` |
-| `gift flow hotfix <项目> <版本>` | `hotfix/<版本>` | 生产分支 |
+| `gift flow feature <项目> <名称>` | `<feature_prefix><名称>` | `develop` |
+| `gift flow release <项目> <版本>` | `<release_prefix><版本>` | `develop` |
+| `gift flow hotfix <项目> <版本>` | `<hotfix_prefix><版本>` | 生产分支 |
 
 - 名称可以只写短名，也可以写完整分支名（例如 `feature/login`、`release/1.2.0`、`hotfix/1.2.1`）；
 - feature/release 的 `develop` 缺失时自动创建；hotfix 的生产分支必须存在；远端分支会解析为 `origin/<分支>`；
@@ -85,6 +87,7 @@ gift flow hotfix demo 1.2.1
 - 工作树位置遵循普通规则：`feature/login` → `worktrees/demo/feature/login`；
 - 旧版本的 `~` 路径可用 `gift worktree rehome <项目>` 迁移到目录层级；
 - `gift flow` 只做创建，不 fetch、不 push、不合并、不打 Tag、不删除分支。
+- `gift flow inspect <项目> [--json]` 只读检查工作流、生产/集成分支和候选 `dev`/`develop`/`development` 分支；候选领先配置的集成分支时给出基点警告，不自动修改配置。
 
 `flow` 的 JSON 输出是 `FlowResult`：
 

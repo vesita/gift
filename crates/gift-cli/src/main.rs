@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use gift_core::{
-    Controller, DirectoryOptions, DoctorReport, DoctorStatus, FlowKind, GiftError, GiftResult,
-    MigrateResult, Ownership, ProjectOptions, ProjectStatus, ProjectSummary, Workflow,
+    Controller, DirectoryOptions, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, GiftError,
+    GiftResult, MigrateResult, Ownership, ProjectOptions, ProjectStatus, ProjectSummary, Workflow,
     WorktreeAddOptions, WorktreeInfo, find_root,
 };
 
@@ -127,6 +127,15 @@ enum ProjectCmd {
         /// Gitflow 集成分支；默认 develop
         #[arg(long)]
         develop_branch: Option<String>,
+        /// Gitflow feature 分支前缀；默认 feature/，例如 feat/
+        #[arg(long)]
+        feature_prefix: Option<String>,
+        /// Gitflow release 分支前缀；默认 release/
+        #[arg(long)]
+        release_prefix: Option<String>,
+        /// Gitflow hotfix 分支前缀；默认 hotfix/
+        #[arg(long)]
+        hotfix_prefix: Option<String>,
         /// 登记后立即把仓库迁移到 projects/<项目>；链接工作树会一并迁入
         #[arg(long = "move")]
         move_repo: bool,
@@ -167,6 +176,15 @@ enum ProjectCmd {
         /// Gitflow 集成分支；默认 develop
         #[arg(long)]
         develop_branch: Option<String>,
+        /// Gitflow feature 分支前缀；默认 feature/，例如 feat/
+        #[arg(long)]
+        feature_prefix: Option<String>,
+        /// Gitflow release 分支前缀；默认 release/
+        #[arg(long)]
+        release_prefix: Option<String>,
+        /// Gitflow hotfix 分支前缀；默认 hotfix/
+        #[arg(long)]
+        hotfix_prefix: Option<String>,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -207,6 +225,15 @@ enum ProjectCmd {
         /// Gitflow 集成分支；默认 develop
         #[arg(long)]
         develop_branch: Option<String>,
+        /// Gitflow feature 分支前缀；省略时保留原值
+        #[arg(long)]
+        feature_prefix: Option<String>,
+        /// Gitflow release 分支前缀；省略时保留原值
+        #[arg(long)]
+        release_prefix: Option<String>,
+        /// Gitflow hotfix 分支前缀；省略时保留原值
+        #[arg(long)]
+        hotfix_prefix: Option<String>,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -230,6 +257,14 @@ impl From<WorkflowArg> for Workflow {
 
 #[derive(Debug, Subcommand)]
 enum FlowCmd {
+    /// 只读检查 Gitflow 配置、实际分支和潜在基点差异
+    Inspect {
+        project: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
     /// 从 develop 创建 feature/<名称> 分支和工作树
     Feature {
         project: String,
@@ -400,6 +435,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                     default_branch,
                     workflow,
                     develop_branch,
+                    feature_prefix,
+                    release_prefix,
+                    hotfix_prefix,
                     move_repo,
                     json,
                 } => {
@@ -411,6 +449,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                             default_branch,
                             workflow: workflow.map(Into::into),
                             develop_branch,
+                            feature_prefix,
+                            release_prefix,
+                            hotfix_prefix,
                         },
                     )?;
                     if move_repo {
@@ -468,6 +509,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                     default_branch,
                     workflow,
                     develop_branch,
+                    feature_prefix,
+                    release_prefix,
+                    hotfix_prefix,
                     json,
                 } => {
                     let project = controller.clone_project(
@@ -478,6 +522,9 @@ fn run(cli: Cli) -> GiftResult<()> {
                             default_branch,
                             workflow: workflow.map(Into::into),
                             develop_branch,
+                            feature_prefix,
+                            release_prefix,
+                            hotfix_prefix,
                         },
                     )?;
                     if json {
@@ -537,12 +584,18 @@ fn run(cli: Cli) -> GiftResult<()> {
                     id,
                     workflow,
                     develop_branch,
+                    feature_prefix,
+                    release_prefix,
+                    hotfix_prefix,
                     json,
                 } => {
-                    let project = controller.set_project_workflow(
+                    let project = controller.set_project_workflow_with_prefixes(
                         &id,
                         workflow.into(),
                         develop_branch.as_deref(),
+                        feature_prefix.as_deref(),
+                        release_prefix.as_deref(),
+                        hotfix_prefix.as_deref(),
                     )?;
                     if json {
                         print_json(&project.summary())
@@ -558,6 +611,15 @@ fn run(cli: Cli) -> GiftResult<()> {
             let root = resolve_root(cli.root)?;
             let controller = Controller::open(&root)?;
             match command {
+                FlowCmd::Inspect { project, json } => {
+                    let diagnosis = controller.flow_inspect(&project)?;
+                    if json {
+                        print_json(&diagnosis)
+                    } else {
+                        print_flow_diagnosis(&diagnosis);
+                        Ok(())
+                    }
+                }
                 FlowCmd::Feature {
                     project,
                     name,
@@ -917,6 +979,42 @@ fn run_flow(
             result.worktree.path.display()
         );
         Ok(())
+    }
+}
+
+fn print_flow_diagnosis(diagnosis: &FlowDiagnosis) {
+    println!("项目: {}", diagnosis.project);
+    println!("工作流: {}", diagnosis.workflow.as_str());
+    println!("生产分支: {}", diagnosis.production_branch);
+    println!(
+        "集成分支: {}（{}）",
+        diagnosis.integration_branch,
+        if diagnosis.integration_exists {
+            "存在"
+        } else {
+            "不存在"
+        }
+    );
+    if !diagnosis.candidates.is_empty() {
+        println!("候选集成分支:");
+        for candidate in &diagnosis.candidates {
+            let mut flags: Vec<String> = Vec::new();
+            if candidate.local {
+                flags.push("本地".to_string());
+            }
+            if candidate.remote {
+                flags.push("远端".to_string());
+            }
+            if let (Some(ahead), Some(behind)) =
+                (candidate.ahead_of_integration, candidate.behind_integration)
+            {
+                flags.push(format!("领先 {ahead} / 落后 {behind}"));
+            }
+            println!("  {} [{}]", candidate.name, flags.join("，"));
+        }
+    }
+    for warning in &diagnosis.warnings {
+        println!("警告: {warning}");
     }
 }
 

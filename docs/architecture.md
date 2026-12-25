@@ -59,6 +59,7 @@ worktree_root = "worktrees/demo"
 # 可选；不写等价于 gitflow
 workflow = "gitflow"
 develop_branch = "develop"
+feature_prefix = "feat/" # 可选，缺省 feature/
 
 [directories.misc]
 path = "misc"
@@ -142,6 +143,7 @@ path = "misc"
 - `workflow` 缺省为 `gitflow`；生产分支是项目的 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`）；显式 `trunk` 才退出；
 - 缺少 `develop` 时从远端 `develop` 或生产分支自动创建；切换回 `trunk` 会清空 `develop_branch`；
 - `flow_add` 只负责创建分支和工作树：`feature/*`、`release/*` 从 `develop` 开始，`hotfix/*` 从生产分支开始；
+- Gitflow 前缀按项目配置，缺省 `feature/`、`release/`、`hotfix/`；`flow_inspect` 只读比较候选集成分支与配置分支，发现领先时提示但不自动切换；
 - 分支名可传短名称或完整前缀名；目标分支已存在时拒绝，不覆盖；
 - `worktree add --from` 解析起点时按「本地分支 → 远端分支 `<remote>/<branch>` → 可解析的 Tag/提交」顺序处理，避免只存在远端的分支无法作为起点；
 - gift 不执行 Gitflow 的 finish：不合并、不 tag、不删除分支、不 fetch/push。合并和回灌 `develop` 必须由用户显式执行。
