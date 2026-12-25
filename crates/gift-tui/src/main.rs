@@ -291,6 +291,51 @@ struct Confirm {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LaunchKind {
+    Shell,
+    Editor,
+}
+
+struct Launch {
+    kind: LaunchKind,
+    path: PathBuf,
+    label: &'static str,
+}
+
+impl Launch {
+    fn run(&self) -> std::io::Result<()> {
+        let status = match self.kind {
+            LaunchKind::Shell => {
+                let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+                std::process::Command::new(shell)
+                    .current_dir(&self.path)
+                    .status()?
+            }
+            LaunchKind::Editor => {
+                let editor = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".into());
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg("exec $GIFT_TUI_EDITOR \"$1\"")
+                    .arg("gift-tui")
+                    .arg(&self.path)
+                    .env("GIFT_TUI_EDITOR", editor)
+                    .status()?
+            }
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "进程退出码 {}",
+                status.code().unwrap_or(1)
+            )))
+        }
+    }
+}
+
 enum WorkerMsg {
     Loaded(Result<Vec<ProjectStatus>, String>),
     Removed(Result<String, String>),
@@ -310,6 +355,10 @@ struct App {
     error: Option<String>,
     confirm: Option<Confirm>,
     add: Option<String>,
+    filter: Option<String>,
+    filter_input: Option<String>,
+    help: bool,
+    launch: Option<Launch>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 }
@@ -330,6 +379,10 @@ impl App {
             error: None,
             confirm: None,
             add: None,
+            filter: None,
+            filter_input: None,
+            help: false,
+            launch: None,
             tx,
             rx,
         }
@@ -369,18 +422,17 @@ impl App {
                     self.project_state.select(Some(project_index));
                     let worktree_index = selected_worktree
                         .and_then(|branch| {
-                            self.statuses[project_index]
-                                .worktrees
+                            self.visible_worktrees()
                                 .iter()
                                 .position(|row| row.branch.as_deref() == Some(branch.as_str()))
                         })
                         .unwrap_or(0);
-                    if self.statuses[project_index].worktrees.is_empty() {
+                    let worktrees = self.visible_worktrees().len();
+                    if worktrees == 0 {
                         self.worktree_state.select(None);
                     } else {
-                        self.worktree_state.select(Some(
-                            worktree_index.min(self.statuses[project_index].worktrees.len() - 1),
-                        ));
+                        self.worktree_state
+                            .select(Some(worktree_index.min(worktrees - 1)));
                     }
                 }
             }
@@ -415,12 +467,34 @@ impl App {
             .and_then(|index| self.statuses.get(index))
     }
 
+    fn visible_worktrees(&self) -> Vec<&WorktreeInfo> {
+        let Some(status) = self.selected_project() else {
+            return Vec::new();
+        };
+        let Some(filter) = self.filter.as_deref().map(str::to_lowercase) else {
+            return status.worktrees.iter().collect();
+        };
+        status
+            .worktrees
+            .iter()
+            .filter(|row| {
+                row.branch
+                    .as_deref()
+                    .is_some_and(|branch| branch.to_lowercase().contains(&filter))
+                    || row
+                        .path
+                        .display()
+                        .to_string()
+                        .to_lowercase()
+                        .contains(&filter)
+            })
+            .collect()
+    }
+
     fn selected_worktree(&self) -> Option<&WorktreeInfo> {
-        self.selected_project().and_then(|status| {
-            self.worktree_state
-                .selected()
-                .and_then(|index| status.worktrees.get(index))
-        })
+        self.worktree_state
+            .selected()
+            .and_then(|index| self.visible_worktrees().get(index).copied())
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -448,7 +522,7 @@ impl App {
                 let current = self.project_state.selected().unwrap_or(0);
                 let next = step(current, delta, len);
                 self.project_state.select(Some(next));
-                let worktrees = self.statuses[next].worktrees.len();
+                let worktrees = self.visible_worktrees().len();
                 if worktrees == 0 {
                     self.worktree_state.select(None);
                 } else {
@@ -456,10 +530,7 @@ impl App {
                 }
             }
             Focus::Worktrees => {
-                let len = self
-                    .selected_project()
-                    .map(|status| status.worktrees.len())
-                    .unwrap_or(0);
+                let len = self.visible_worktrees().len();
                 if len == 0 {
                     return;
                 }
@@ -532,6 +603,29 @@ impl App {
         self.add = Some(String::new());
     }
 
+    fn request_launch(&mut self, kind: LaunchKind) {
+        if self.loading || self.pending {
+            return;
+        }
+        let Some(worktree) = self.selected_worktree() else {
+            self.message = Some("先选择一个工作树".into());
+            return;
+        };
+        if !worktree.path.is_dir() {
+            self.message = Some("工作树目录不存在".into());
+            return;
+        }
+        let label = match kind {
+            LaunchKind::Shell => "shell",
+            LaunchKind::Editor => "编辑器",
+        };
+        self.launch = Some(Launch {
+            kind,
+            path: worktree.path.clone(),
+            label,
+        });
+    }
+
     fn confirm_add(&mut self) {
         let Some(branch) = self.add.take() else {
             return;
@@ -575,6 +669,17 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return false;
         }
+        if key.modifiers.contains(event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return true;
+        }
+        if self.help {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') => self.help = false,
+                KeyCode::Char('q') => return true,
+                _ => {}
+            }
+            return false;
+        }
         if self.confirm.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.confirm_delete(),
@@ -601,8 +706,36 @@ impl App {
             }
             return false;
         }
+        if self.filter_input.is_some() {
+            match key.code {
+                KeyCode::Char(ch) => {
+                    if let Some(input) = self.filter_input.as_mut() {
+                        input.push(ch);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(input) = self.filter_input.as_mut() {
+                        input.pop();
+                    }
+                }
+                KeyCode::Enter => self.apply_filter(),
+                KeyCode::Esc => self.filter_input = None,
+                _ => {}
+            }
+            return false;
+        }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc => {
+                if self.filter.is_some() {
+                    self.filter = None;
+                    let len = self.visible_worktrees().len();
+                    self.worktree_state
+                        .select(if len == 0 { None } else { Some(0) });
+                } else {
+                    return true;
+                }
+            }
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Tab => {
                 self.focus = match self.focus {
@@ -611,9 +744,7 @@ impl App {
                 };
                 if self.focus == Focus::Worktrees
                     && self.worktree_state.selected().is_none()
-                    && self
-                        .selected_project()
-                        .is_some_and(|status| !status.worktrees.is_empty())
+                    && !self.visible_worktrees().is_empty()
                 {
                     self.worktree_state.select(Some(0));
                 }
@@ -622,9 +753,31 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Char('d') => self.request_delete(),
             KeyCode::Char('a') => self.request_add(),
+            KeyCode::Char('o') => self.request_launch(LaunchKind::Shell),
+            KeyCode::Char('e') => self.request_launch(LaunchKind::Editor),
+            KeyCode::Char('/') => {
+                self.filter_input = Some(self.filter.clone().unwrap_or_default());
+            }
+            KeyCode::Char('?') => self.help = true,
             _ => {}
         }
         false
+    }
+
+    fn apply_filter(&mut self) {
+        let Some(input) = self.filter_input.take() else {
+            return;
+        };
+        let trimmed = input.trim();
+        self.filter = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.focus = Focus::Worktrees;
+        let len = self.visible_worktrees().len();
+        self.worktree_state
+            .select(if len == 0 { None } else { Some(0) });
     }
 }
 
@@ -656,13 +809,17 @@ fn run(args: Args) -> GiftResult<()> {
             find_root(&cwd).ok_or(GiftError::NotInitialized(cwd))?
         }
     };
-    let mut terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
-    let result = run_app(&mut terminal, root, theme);
+    let terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
+    let result = run_app(terminal, root, theme);
     ratatui::restore();
-    result
+    result.map(|_| ())
 }
 
-fn run_app(terminal: &mut DefaultTerminal, root: PathBuf, theme: Theme) -> GiftResult<()> {
+fn run_app(
+    mut terminal: DefaultTerminal,
+    root: PathBuf,
+    theme: Theme,
+) -> GiftResult<DefaultTerminal> {
     let mut app = App::new(root, theme);
     app.refresh();
     loop {
@@ -676,7 +833,21 @@ fn run_app(terminal: &mut DefaultTerminal, root: PathBuf, theme: Theme) -> GiftR
             && let Event::Key(key) = event::read().map_err(|e| GiftError::io("terminal", e))?
             && app.handle_key(key)
         {
-            return Ok(());
+            return Ok(terminal);
+        }
+        if let Some(launch) = app.launch.take() {
+            ratatui::restore();
+            let outcome = launch.run();
+            terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
+            match outcome {
+                Ok(()) => {
+                    app.message = Some(format!("已打开{}", launch.label));
+                }
+                Err(error) => {
+                    app.error = Some(format!("打开{}失败：{error}", launch.label));
+                }
+            }
+            app.refresh();
         }
     }
 }
@@ -686,11 +857,14 @@ fn render(frame: &mut Frame, app: &mut App) {
     let [header_area, main, footer_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(3),
+        Constraint::Length(5),
     ])
     .areas(frame.area());
     let [projects_area, worktrees_area] =
         Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(main);
+    let [worktree_list_area, details_area] =
+        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .areas(worktrees_area);
 
     let (project_count, worktree_count, dirty_count) = app.counts();
     frame.render_widget(
@@ -746,51 +920,76 @@ fn render(frame: &mut Frame, app: &mut App) {
     }
 
     let worktree_title = match app.selected_project() {
+        Some(status) if app.filter.is_some() => format!(
+            "工作树 · {} · 过滤: {}",
+            status.project.id,
+            app.filter.as_deref().unwrap_or("")
+        ),
         Some(status) => format!("工作树 · {}", status.project.id),
         None => "工作树".into(),
     };
-    let worktree_items: Vec<ListItem> = app
-        .selected_project()
-        .map(|status| {
-            status
-                .worktrees
-                .iter()
-                .map(|row| ListItem::new(worktree_line(row, &theme)))
-                .collect()
-        })
-        .unwrap_or_default();
-    if worktree_items.is_empty() {
+    let (worktree_items, project_error) = {
+        let visible = app.visible_worktrees();
+        let items: Vec<ListItem> = visible
+            .iter()
+            .map(|row| ListItem::new(worktree_line(row, &theme)))
+            .collect();
+        let error = app
+            .selected_project()
+            .and_then(|status| status.error.clone());
+        (items, error)
+    };
+    if let Some(error) = &project_error {
+        frame.render_widget(
+            empty_panel("工作树", "项目状态读取失败", error, &theme),
+            worktree_list_area,
+        );
+    } else if worktree_items.is_empty() {
         let hint = if app.selected_project().is_some() {
-            "用 gift worktree add 创建"
+            if app.filter.is_some() {
+                "按 Esc 清除过滤"
+            } else {
+                "用 gift worktree add 创建"
+            }
         } else {
             "先在左侧选择项目"
         };
         frame.render_widget(
             empty_panel("工作树", "这个项目还没有工作树", hint, &theme),
-            worktrees_area,
+            worktree_list_area,
         );
     } else {
         let worktrees = List::new(worktree_items)
             .block(panel_block(worktree_title, &theme))
             .highlight_style(theme.selected_style(app.focus == Focus::Worktrees))
             .highlight_symbol("> ");
-        frame.render_stateful_widget(worktrees, worktrees_area, &mut app.worktree_state);
+        frame.render_stateful_widget(worktrees, worktree_list_area, &mut app.worktree_state);
     }
+    render_details(frame, details_area, app, &theme);
 
-    let mut footer_lines = vec![Line::from(vec![
+    let key_line = Line::from(vec![
         Span::styled("q", theme.accent_style()),
-        Span::raw(" 退出  "),
+        Span::raw(" 退出 "),
         Span::styled("r", theme.accent_style()),
-        Span::raw(" 刷新  "),
+        Span::raw(" 刷新 "),
         Span::styled("Tab", theme.accent_style()),
-        Span::raw(" 切换焦点  "),
+        Span::raw(" 焦点 "),
         Span::styled("↑/↓", theme.accent_style()),
-        Span::raw(" 选择  "),
+        Span::raw(" 选择 "),
         Span::styled("d", theme.accent_style()),
-        Span::raw(" 删除干净工作树  "),
+        Span::raw(" 删除 "),
         Span::styled("a", theme.accent_style()),
-        Span::raw(" 新建分支工作树"),
-    ])];
+        Span::raw(" 新建 "),
+        Span::styled("o", theme.accent_style()),
+        Span::raw(" shell "),
+        Span::styled("e", theme.accent_style()),
+        Span::raw(" 编辑器 "),
+        Span::styled("/", theme.accent_style()),
+        Span::raw(" 过滤 "),
+        Span::styled("?", theme.accent_style()),
+        Span::raw(" 帮助"),
+    ]);
+    let mut footer_lines = Vec::new();
     if let Some(error) = &app.error {
         footer_lines.push(Line::from(vec![
             Span::styled(theme.icons.warning, theme.danger_style()),
@@ -810,6 +1009,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     } else {
         footer_lines.push(Line::from(""));
     }
+    footer_lines.push(key_line);
     let footer = Paragraph::new(footer_lines)
         .block(panel_block("gift".into(), &theme))
         .wrap(Wrap { trim: true });
@@ -895,6 +1095,159 @@ fn render(frame: &mut Frame, app: &mut App) {
             .wrap(Wrap { trim: true });
         frame.render_widget(paragraph, popup);
     }
+
+    if let Some(input) = &app.filter_input {
+        let area = frame.area();
+        let width = area.width.min(72);
+        let height = 7;
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let popup = Rect::new(x, y, width, height);
+        frame.render_widget(Clear, popup);
+        let text = vec![
+            Line::from(vec![
+                Span::raw("过滤分支或路径: "),
+                Span::styled(format!("{input}▏"), theme.accent_style()),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(" Enter 应用 ", theme.brand_style()),
+                Span::raw("  "),
+                Span::styled(" Esc 取消 ", theme.muted_style()),
+            ]),
+        ];
+        let paragraph = Paragraph::new(text)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Line::from(Span::styled("过滤工作树", theme.title_style())))
+                    .border_style(theme.accent_style()),
+            )
+            .wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, popup);
+    }
+
+    if app.help {
+        let area = frame.area();
+        let width = area.width.min(72);
+        let height = area.height.min(15);
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let popup = Rect::new(x, y, width, height);
+        frame.render_widget(Clear, popup);
+        let text = vec![
+            Line::from("q / Ctrl+C / Esc  退出"),
+            Line::from("r  刷新"),
+            Line::from("Tab  切换焦点"),
+            Line::from("↑/↓ 或 j/k  选择"),
+            Line::from("a  新建分支工作树"),
+            Line::from("d  删除干净的工具管理工作树"),
+            Line::from("o  在选中工作树打开 shell"),
+            Line::from("e  在选中工作树打开编辑器"),
+            Line::from("/  过滤当前项目的工作树"),
+            Line::from("Esc  清除过滤"),
+            Line::from("?  显示或关闭本帮助"),
+        ];
+        let paragraph = Paragraph::new(text)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Line::from(Span::styled("帮助", theme.title_style())))
+                    .border_style(theme.accent_style()),
+            )
+            .wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, popup);
+    }
+}
+
+fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = panel_block("详情".into(), theme);
+    if let Some(error) = app
+        .selected_project()
+        .and_then(|status| status.error.as_ref())
+    {
+        let paragraph = Paragraph::new(vec![
+            Line::from(Span::styled("项目状态读取失败", theme.danger_style())),
+            Line::from(error.clone()),
+        ])
+        .block(block)
+        .wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, area);
+        return;
+    }
+    let Some(worktree) = app.selected_worktree() else {
+        let paragraph = Paragraph::new("选择一个工作树查看详情")
+            .block(block)
+            .wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, area);
+        return;
+    };
+
+    let branch = worktree
+        .branch
+        .clone()
+        .unwrap_or_else(|| "(detached)".to_string());
+    let ownership = if worktree.primary {
+        "主检出"
+    } else if worktree.managed {
+        "工具管理"
+    } else {
+        "外部"
+    };
+    let mut lines = vec![
+        detail_line("分支", branch, theme),
+        detail_line("路径", worktree.path.display().to_string(), theme),
+        detail_line("归属", ownership, theme),
+    ];
+    if let Some(head) = &worktree.head {
+        lines.push(detail_line(
+            "HEAD",
+            head.chars().take(10).collect::<String>(),
+            theme,
+        ));
+    }
+    if let Some(upstream) = &worktree.upstream {
+        let mut value = upstream.clone();
+        if let (Some(ahead), Some(behind)) = (worktree.ahead, worktree.behind) {
+            value.push_str(&format!("  ↑{ahead} ↓{behind}"));
+        }
+        lines.push(detail_line("上游", value, theme));
+    }
+    if let Some(changes) = &worktree.changes {
+        lines.push(detail_line(
+            "改动",
+            format!(
+                "staged {} / unstaged {} / untracked {} / conflict {}",
+                changes.staged, changes.unstaged, changes.untracked, changes.conflicted
+            ),
+            theme,
+        ));
+    }
+    if let Some(operation) = &worktree.operation {
+        lines.push(detail_line("进行中", operation.clone(), theme));
+    }
+    if let Some(reason) = &worktree.lock_reason {
+        lines.push(detail_line("锁定", reason.clone(), theme));
+    } else if worktree.locked {
+        lines.push(detail_line("锁定", "是", theme));
+    }
+    if let Some(reason) = &worktree.prunable_reason {
+        lines.push(detail_line("prunable", reason.clone(), theme));
+    } else if worktree.prunable {
+        lines.push(detail_line("prunable", "是", theme));
+    }
+    if let Some(error) = &worktree.status_error {
+        lines.push(detail_line("状态错误", error.clone(), theme));
+    }
+    let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, area);
+}
+
+fn detail_line(label: &str, value: impl Into<String>, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label}: "), theme.muted_style()),
+        Span::raw(value.into()),
+    ])
 }
 
 fn panel_block(title: String, theme: &Theme) -> Block<'static> {
@@ -965,6 +1318,12 @@ fn worktree_line(row: &WorktreeInfo, theme: &Theme) -> Line<'static> {
     if row.operation_in_progress {
         spans.push(Span::styled(" [合并/变基中]", theme.danger_style()));
     }
+    if let (Some(ahead), Some(behind)) = (row.ahead, row.behind) {
+        spans.push(Span::styled(
+            format!(" ↑{ahead} ↓{behind}"),
+            theme.muted_style(),
+        ));
+    }
     if row.locked {
         spans.push(Span::styled(" [locked]", theme.muted_style()));
     }
@@ -1002,7 +1361,7 @@ fn display_root(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gift_core::ProjectSummary;
+    use gift_core::{ChangeSummary, ProjectSummary};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1031,8 +1390,22 @@ mod tests {
                 primary: false,
                 managed: true,
                 dirty: Some(false),
+                status_error: None,
+                upstream: Some("origin/feat/x".into()),
+                ahead: Some(1),
+                behind: Some(2),
+                changes: Some(ChangeSummary {
+                    staged: 0,
+                    unstaged: 1,
+                    untracked: 2,
+                    conflicted: 0,
+                }),
                 operation_in_progress: false,
+                operation: None,
+                lock_reason: None,
+                prunable_reason: None,
             }],
+            error: None,
         }];
         app.project_state.select(Some(0));
         app.worktree_state.select(Some(0));
@@ -1110,5 +1483,85 @@ mod tests {
         assert_eq!(app.add.as_deref(), Some("f"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
         assert!(app.add.is_none());
+    }
+
+    #[test]
+    fn renders_footer_error_message() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("测试终端");
+        let mut app = app_with_data();
+        app.error = Some("状态读取失败：测试错误".into());
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("渲染错误状态");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("测试错误"),
+            "footer 错误行必须可见，实际缓冲区：{text:?}"
+        );
+    }
+
+    #[test]
+    fn filter_limits_visible_worktrees() {
+        let mut app = app_with_data();
+        app.filter = Some("feat".into());
+        assert_eq!(app.visible_worktrees().len(), 1);
+        app.filter = Some("not-found".into());
+        assert!(app.visible_worktrees().is_empty());
+    }
+
+    #[test]
+    fn renders_worktree_details() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("测试终端");
+        let mut app = app_with_data();
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("渲染详情");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("origin/feat/x"));
+        assert!(text.contains("staged 0"));
+    }
+
+    #[test]
+    fn help_toggles_with_question_mark_and_escape() {
+        let mut app = app_with_data();
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), event::KeyModifiers::NONE));
+        assert!(app.help);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        assert!(!app.help);
+    }
+
+    #[test]
+    fn slash_filters_visible_worktrees() {
+        let mut app = app_with_data();
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), event::KeyModifiers::NONE));
+        assert!(app.filter_input.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), event::KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
+        assert_eq!(app.filter.as_deref(), Some("f"));
+        assert_eq!(app.visible_worktrees().len(), 1);
+    }
+
+    #[test]
+    fn editor_shortcut_requests_launch_for_existing_worktree() {
+        let mut app = app_with_data();
+        let path = std::env::current_dir().expect("当前目录");
+        app.statuses[0].worktrees[0].path = path.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), event::KeyModifiers::NONE));
+        let launch = app.launch.as_ref().expect("应请求打开编辑器");
+        assert!(matches!(launch.kind, LaunchKind::Editor));
+        assert_eq!(launch.path, path);
     }
 }

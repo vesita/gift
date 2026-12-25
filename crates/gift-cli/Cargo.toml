@@ -2,6 +2,7 @@
 name = "gift-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "gift 命令行入口"
 
@@ -12,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 gift-core = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

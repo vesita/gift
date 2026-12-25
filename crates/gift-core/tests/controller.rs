@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gift_core::{Controller, GiftError, Ownership, ProjectOptions, WorktreeAddOptions};
+use gift_core::{
+    Controller, DirectoryOptions, DoctorStatus, GiftError, Ownership, ProjectOptions,
+    WorktreeAddOptions,
+};
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -494,7 +497,7 @@ fn migrate_moves_repo_into_projects_and_marks_managed() {
 }
 
 #[test]
-fn migrate_refuses_linked_worktree() {
+fn migrate_moves_linked_worktree_into_project_worktree_root() {
     let temp = TempDir::new().expect("临时目录");
     let repo = make_repo(temp.path(), "product", "main");
     git(&repo, &["branch", "feature"]);
@@ -513,15 +516,392 @@ fn migrate_refuses_linked_worktree() {
         .add_project(&repo, ProjectOptions::default())
         .expect("登记项目");
 
+    let dry = control
+        .migrate_project("product", false, true)
+        .expect("dry-run 应报告工作树迁移计划");
+    assert!(dry.dry_run);
+    assert_eq!(dry.worktree_moves.len(), 1);
+    assert_eq!(dry.worktree_moves[0].branch.as_deref(), Some("feature"));
+    assert!(!dry.worktree_moves[0].moved);
+    assert!(manual.exists());
+    assert!(repo.exists());
+
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("应能迁移含链接工作树的仓库");
+    let target = control.root().join("worktrees/product/feature");
+    assert!(result.moved);
+    assert_eq!(result.worktree_moves.len(), 1);
+    assert!(result.worktree_moves[0].moved);
+    assert_eq!(result.worktree_moves[0].destination, target);
+    assert!(!manual.exists());
+    assert!(!repo.exists());
+    assert!(target.join("README.md").is_file());
+
+    let project = control.project("product").expect("迁移后的项目");
+    assert_eq!(project.ownership, Ownership::Managed);
+    let listed = git(&project.path, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(target.to_str().expect("UTF-8 路径")));
+
+    let statuses = control.project_status(Some("product")).expect("状态");
+    let feature = statuses[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feature"))
+        .expect("迁移后仍应看到 feature 工作树");
+    assert!(feature.managed);
+    assert_eq!(feature.dirty, Some(false));
+}
+
+#[test]
+fn migrate_moves_linked_worktree_nested_inside_main_repo() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feat/nested"]);
+    write(&repo.join(".git/info/exclude"), ".agents/\n");
+    let nested = repo.join(".agents/worktrees/feat/nested");
+    fs::create_dir_all(nested.parent().expect("父目录")).expect("创建工作树父目录");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            nested.to_str().expect("UTF-8 路径"),
+            "feat/nested",
+        ],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("应能把主仓库内部的工作树移出");
+    let target = control.root().join("worktrees/product/feat~nested");
+    assert_eq!(result.worktree_moves.len(), 1);
+    assert_eq!(result.worktree_moves[0].destination, target);
+    assert!(!nested.exists());
+    assert!(target.join("README.md").is_file());
+    assert!(!repo.exists());
+
+    let project = control.project("product").expect("迁移后的项目");
+    let listed = git(&project.path, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(target.to_str().expect("UTF-8 路径")));
+    assert!(!listed.contains(nested.to_str().expect("UTF-8 路径")));
+}
+
+#[test]
+fn migrate_moves_linked_worktree_with_submodules_and_nested_submodule() {
+    let temp = TempDir::new().expect("临时目录");
+    let nested = make_repo(temp.path(), "nested", "main");
+    let sub = make_repo(temp.path(), "sub", "main");
+    git(
+        &sub,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            nested.to_str().expect("UTF-8 路径"),
+            "nested",
+        ],
+    );
+    git(&sub, &["add", ".gitmodules", "nested"]);
+    git(&sub, &["commit", "-qm", "chore: 添加嵌套子模块"]);
+
+    let repo = make_repo(temp.path(), "product", "main");
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.to_str().expect("UTF-8 路径"),
+            "vendor/sub",
+        ],
+    );
+    git(&repo, &["add", ".gitmodules", "vendor/sub"]);
+    git(&repo, &["commit", "-qm", "chore: 添加子模块"]);
+    git(&repo, &["branch", "feature"]);
+    let manual = temp.path().join("manual-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "feature",
+        ],
+    );
+    git(
+        &manual,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    assert!(manual.join("vendor/sub/nested/README.md").is_file());
+
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("应能迁移含子模块的链接工作树");
+    let target = control.root().join("worktrees/product/feature");
+    assert_eq!(result.worktree_moves.len(), 1);
+    assert!(result.worktree_moves[0].moved);
+    assert_eq!(result.worktree_moves[0].destination, target);
+    assert!(!manual.exists());
+    assert!(target.join("vendor/sub/README.md").is_file());
+    assert!(target.join("vendor/sub/nested/README.md").is_file());
+    assert_eq!(git(&target, &["status", "--porcelain"]), "");
+    let status = git(&target, &["submodule", "status", "--recursive"]);
+    assert!(status.contains("vendor/sub"));
+    assert!(status.contains("nested"));
+
+    let project = control.project("product").expect("迁移后的项目");
+    let listed = git(&project.path, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(target.to_str().expect("UTF-8 路径")));
+}
+
+#[test]
+fn migrate_keeps_managed_worktree_in_place_and_repairs_metadata() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let worktree = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("先创建工作树");
+
+    let result = control
+        .migrate_project("product", false, false)
+        .expect("应能迁移并保留已在工作树根下的工作树");
+    assert_eq!(result.worktree_moves.len(), 1);
+    assert!(!result.worktree_moves[0].moved);
+    assert_eq!(result.worktree_moves[0].destination, worktree.path);
+    assert!(worktree.path.join("README.md").is_file());
+    assert!(!repo.exists());
+
+    let project = control.project("product").expect("迁移后的项目");
+    let listed = git(&project.path, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(worktree.path.to_str().expect("UTF-8 路径")));
+    assert_eq!(
+        git(&worktree.path, &["status", "--porcelain"]),
+        "",
+        "工作树元数据应可读"
+    );
+}
+
+#[test]
+fn migrate_refuses_dirty_linked_worktree_without_force() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let manual = temp.path().join("manual-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "feature",
+        ],
+    );
+    write(&manual.join("README.md"), "dirty worktree\n");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
     let error = control
         .migrate_project("product", false, false)
-        .expect_err("有链接工作树时不应迁移");
-    assert!(matches!(error, GiftError::ProjectHasLinkedWorktrees(_, _)));
+        .expect_err("脏链接工作树默认不迁移");
+    assert!(matches!(error, GiftError::WorktreeDirty(_)));
     assert!(repo.exists());
+    assert!(manual.exists());
+
+    control
+        .migrate_project("product", true, false)
+        .expect("显式 --force 应能迁移");
+    let target = control.root().join("worktrees/product/feature");
     assert_eq!(
-        control.project("product").expect("项目仍在").ownership,
-        Ownership::Adopted
+        fs::read_to_string(target.join("README.md")).expect("读取改动"),
+        "dirty worktree\n"
     );
+    assert!(!manual.exists());
+}
+
+#[test]
+fn migrate_refuses_linked_worktree_target_collision() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let manual = temp.path().join("manual-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "feature",
+        ],
+    );
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let target = control.root().join("worktrees/product/feature");
+    fs::create_dir_all(&target).expect("预置冲突目标");
+
+    let error = control
+        .migrate_project("product", false, false)
+        .expect_err("目标冲突时不应迁移");
+    assert!(matches!(error, GiftError::WorktreePathExists(_)));
+    assert!(repo.exists());
+    assert!(manual.exists());
+    assert!(!target.join("README.md").exists());
+}
+
+#[test]
+fn directory_add_registers_without_moving_and_remove_keeps_content() {
+    let temp = TempDir::new().expect("临时目录");
+    let mut control = init_control(&temp);
+    let misc = control.root().join("misc");
+    fs::create_dir_all(&misc).expect("创建用户目录");
+    write(&misc.join("notes.txt"), "keep\n");
+
+    let summary = control
+        .add_directory(
+            &misc,
+            DirectoryOptions {
+                name: Some("misc".to_owned()),
+            },
+        )
+        .expect("登记用户目录");
+    assert_eq!(summary.id, "misc");
+    assert_eq!(summary.path, misc);
+
+    let listed = control.directories().expect("列出用户目录");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, misc);
+    let manifest = fs::read_to_string(control.manifest_path()).expect("读取清单");
+    assert!(manifest.contains("[directories.misc]"));
+    assert!(manifest.contains("path = \"misc\""));
+
+    control.remove_directory("misc").expect("移除用户目录登记");
+    assert_eq!(
+        fs::read_to_string(misc.join("notes.txt")).expect("内容保留"),
+        "keep\n"
+    );
+    assert!(control.directories().expect("列出用户目录").is_empty());
+    assert!(matches!(
+        control.remove_directory("misc"),
+        Err(GiftError::DirectoryNotFound(_))
+    ));
+}
+
+#[test]
+fn directory_add_rejects_reserved_overlap_and_outside_paths() {
+    let temp = TempDir::new().expect("临时目录");
+    let mut control = init_control(&temp);
+    let repo = make_repo(control.root(), "adopted", "main");
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let inside_project = repo.join("docs");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&inside_project).expect("创建项目内目录");
+    fs::create_dir_all(&outside).expect("创建控制目录外目录");
+    let cases = [
+        control.root().to_path_buf(),
+        control.root().join(".gift"),
+        control.root().join("projects"),
+        control.root().join("worktrees"),
+        repo.clone(),
+        inside_project,
+        outside,
+    ];
+    for case in cases {
+        let error = control
+            .add_directory(&case, DirectoryOptions::default())
+            .expect_err("保留目录、项目路径和控制目录外路径都应被拒绝");
+        assert!(
+            matches!(error, GiftError::DirectoryNotAllowed(_, _)),
+            "路径 {} 的错误类型不对：{error}",
+            case.display()
+        );
+    }
+    assert!(control.directories().expect("用户目录").is_empty());
+}
+
+#[test]
+fn project_add_rejects_path_inside_user_directory() {
+    let temp = TempDir::new().expect("临时目录");
+    let mut control = init_control(&temp);
+    let misc = control.root().join("misc");
+    fs::create_dir_all(&misc).expect("创建用户目录");
+    control
+        .add_directory(
+            &misc,
+            DirectoryOptions {
+                name: Some("misc".to_owned()),
+            },
+        )
+        .expect("登记用户目录");
+    let repo = make_repo(&misc, "repo", "main");
+
+    let error = control
+        .add_project(&repo, ProjectOptions::default())
+        .expect_err("项目不能位于用户目录内");
+    assert!(matches!(error, GiftError::ProjectOverlapsDirectory(_, _)));
+    assert!(control.projects().expect("项目").is_empty());
+}
+
+#[test]
+fn doctor_reports_missing_user_directory() {
+    let temp = TempDir::new().expect("临时目录");
+    let mut control = init_control(&temp);
+    let misc = control.root().join("misc");
+    fs::create_dir_all(&misc).expect("创建用户目录");
+    control
+        .add_directory(
+            &misc,
+            DirectoryOptions {
+                name: Some("misc".to_owned()),
+            },
+        )
+        .expect("登记用户目录");
+
+    let healthy = control.doctor();
+    let check = healthy
+        .checks
+        .iter()
+        .find(|check| check.name == "用户目录 misc")
+        .expect("应有用户目录检查");
+    assert_eq!(check.status, DoctorStatus::Ok);
+
+    fs::remove_dir_all(&misc).expect("删除用户目录");
+    let report = control.doctor();
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "用户目录 misc")
+        .expect("应有用户目录检查");
+    assert_eq!(check.status, DoctorStatus::Warning);
 }
 
 #[test]
@@ -685,4 +1065,307 @@ fn stale_rebase_head_without_rebase_directory_does_not_block_migration() {
         .expect("残留 REBASE_HEAD 不应阻止迁移");
     assert!(result.moved);
     assert!(result.destination.join(".git/REBASE_HEAD").exists());
+}
+
+#[test]
+fn clone_failure_with_invalid_default_branch_leaves_no_project_dir() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let mut control = init_control(&temp);
+
+    let error = control
+        .clone_project(
+            upstream.to_str().expect("UTF-8 路径"),
+            ProjectOptions {
+                name: Some("cloned".to_string()),
+                default_branch: Some("does-not-exist".to_string()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect_err("不存在的默认分支应让 clone 失败");
+    assert!(matches!(error, GiftError::BranchNotFound { .. }));
+    assert!(
+        !control.root().join("projects/cloned").exists(),
+        "失败后不应留下半成品项目目录"
+    );
+    assert!(control.projects().expect("列出项目").is_empty());
+}
+
+#[test]
+fn clone_does_not_delete_a_preexisting_destination() {
+    let temp = TempDir::new().expect("临时目录");
+    let upstream = make_repo(temp.path(), "upstream", "main");
+    let mut control = init_control(&temp);
+    let destination = control.root().join("projects/cloned");
+    write(&destination.join("keep.txt"), "keep\n");
+
+    let error = control
+        .clone_project(
+            upstream.to_str().expect("UTF-8 路径"),
+            ProjectOptions {
+                name: Some("cloned".to_string()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect_err("目标已存在时应拒绝");
+    assert!(matches!(error, GiftError::DestinationExists(_)));
+    assert!(destination.join("keep.txt").is_file());
+}
+
+#[test]
+fn project_remove_force_cleans_missing_repo_registration() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    fs::remove_dir_all(&repo).expect("删除测试仓库");
+
+    control
+        .remove_project_force("product", false)
+        .expect_err("仓库不可读时默认应拒绝");
+    assert_eq!(control.projects().expect("列出项目").len(), 1);
+
+    control
+        .remove_project_force("product", true)
+        .expect("显式 force 应能移除失效登记");
+    assert!(control.projects().expect("列出项目").is_empty());
+}
+
+#[test]
+fn project_remove_force_allows_managed_worktrees_without_deleting_data() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+
+    control
+        .remove_project_force("product", true)
+        .expect("显式 force 应能移除登记");
+    assert!(control.projects().expect("列出项目").is_empty());
+    assert!(repo.join(".git").exists());
+    assert!(added.path.exists(), "force 也不应删除工作树数据");
+}
+
+#[test]
+fn revert_and_sequencer_are_detected_as_in_progress() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    let git_dir = PathBuf::from(git(&added.path, &["rev-parse", "--absolute-git-dir"]));
+
+    write(&git_dir.join("REVERT_HEAD"), "");
+    let error = control
+        .worktree_remove("product", "feature", true)
+        .expect_err("revert 中的工作树不应删除");
+    assert!(matches!(error, GiftError::WorktreeOperationInProgress(_)));
+    assert!(added.path.exists());
+    fs::remove_file(git_dir.join("REVERT_HEAD")).expect("删除 REVERT_HEAD");
+
+    fs::create_dir_all(git_dir.join("sequencer")).expect("创建 sequencer");
+    let error = control
+        .worktree_remove("product", "feature", true)
+        .expect_err("sequencer 中的工作树不应删除");
+    assert!(matches!(error, GiftError::WorktreeOperationInProgress(_)));
+    assert!(added.path.exists());
+}
+
+#[test]
+fn primary_checkout_under_worktree_root_is_not_managed() {
+    let temp = TempDir::new().expect("临时目录");
+    let mut control = init_control(&temp);
+    let repo = make_repo(&control.root().join("worktrees/demo"), "main", "main");
+    let project = control
+        .add_project(
+            &repo,
+            ProjectOptions {
+                name: Some("demo".to_string()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("登记项目");
+    assert_eq!(project.worktree_root, control.root().join("worktrees/demo"));
+    let rows = control.list_worktrees("demo").expect("列出工作树");
+    let primary = rows.iter().find(|row| row.primary).expect("应有主检出");
+    assert!(!primary.managed, "主检出不能被标记为工具管理");
+    let error = control
+        .worktree_remove("demo", "main", false)
+        .expect_err("主检出不应被删除");
+    assert!(matches!(error, GiftError::WorktreeNotManaged(_)));
+}
+
+#[test]
+fn path_with_trailing_space_is_not_trimmed() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product ", "main");
+    let mut control = init_control(&temp);
+    let project = control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记带尾随空格的仓库");
+    assert_eq!(project.path, repo.canonicalize().expect("仓库路径"));
+}
+
+#[test]
+fn status_reports_changes_and_upstream_details() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    assert_eq!(
+        control
+            .worktree_path("product", "feature")
+            .expect("工作树路径"),
+        added.path
+    );
+
+    git(
+        &added.path,
+        &["branch", "--set-upstream-to=main", "feature"],
+    );
+    write(&added.path.join("ahead.txt"), "ahead\n");
+    git(&added.path, &["add", "ahead.txt"]);
+    git(&added.path, &["commit", "-qm", "feat: ahead"]);
+    write(&added.path.join("README.md"), "dirty\n");
+
+    let rows = control.list_worktrees("product").expect("列出工作树");
+    let feature = rows
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feature"))
+        .expect("应包含 feature");
+    assert_eq!(feature.upstream.as_deref(), Some("main"));
+    assert_eq!(feature.ahead, Some(1));
+    assert_eq!(feature.behind, Some(0));
+    assert_eq!(feature.dirty, Some(true));
+    let changes = feature.changes.as_ref().expect("应有改动统计");
+    assert_eq!(changes.unstaged, 1);
+    assert_eq!(changes.staged, 0);
+}
+
+#[test]
+fn worktree_remove_check_does_not_delete() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+
+    let checked = control
+        .worktree_remove_check("product", "feature", false)
+        .expect("dry-run 检查");
+    assert_eq!(checked.path, added.path);
+    assert!(added.path.exists(), "检查不应删除工作树");
+}
+
+#[test]
+fn prune_removes_managed_stale_metadata() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let added = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建工作树");
+    fs::remove_dir_all(&added.path).expect("删除工作树目录");
+
+    let dry_run = control
+        .prune_worktrees("product", true)
+        .expect("prune dry-run");
+    assert!(!dry_run.is_empty(), "应报告可清理的元数据");
+    assert!(
+        control
+            .list_worktrees("product")
+            .expect("列出工作树")
+            .iter()
+            .any(|row| row.prunable)
+    );
+    control
+        .prune_worktrees("product", false)
+        .expect("prune 实际清理");
+    assert!(
+        !control
+            .list_worktrees("product")
+            .expect("列出工作树")
+            .iter()
+            .any(|row| row.prunable)
+    );
+}
+
+#[test]
+fn doctor_reports_healthy_and_broken_projects() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+
+    let report = control.doctor();
+    assert!(
+        !report.has_errors(),
+        "健康项目不应有错误：{:?}",
+        report.checks
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name == "Git" && check.status == DoctorStatus::Ok)
+    );
+
+    fs::remove_dir_all(&repo).expect("删除测试仓库");
+    let report = control.doctor();
+    assert!(report.has_errors());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| { check.name == "项目 product" && check.status == DoctorStatus::Error })
+    );
+}
+
+#[test]
+fn stale_controller_cannot_add_worktree_after_project_removed() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut remover = init_control(&temp);
+    remover
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let creator = Controller::open(remover.root()).expect("打开第二个控制器");
+
+    remover.remove_project("product").expect("移除登记");
+    let error = creator
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect_err("已移除的项目不应还能创建工作树");
+    assert!(matches!(error, GiftError::ProjectNotFound(_)));
+    assert!(!remover.root().join("worktrees/product/feature").exists());
 }

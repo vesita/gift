@@ -17,8 +17,23 @@ pub enum GiftError {
     #[error("项目 {0} 已存在；换一个名称或先移除登记")]
     ProjectExists(String),
 
+    #[error("名称 {0} 已被另一个项目或用户目录使用；请换一个名称")]
+    NameInUse(String),
+
     #[error("项目 {0} 不存在；用 `gift project list` 查看已登记项目")]
     ProjectNotFound(String),
+
+    #[error("用户目录 {0} 已登记；换一个名称或先移除登记")]
+    DirectoryExists(String),
+
+    #[error("用户目录 {0} 不存在；用 `gift dir list` 查看已登记目录")]
+    DirectoryNotFound(String),
+
+    #[error("目录 {0} 不能登记为用户目录：{1}")]
+    DirectoryNotAllowed(PathBuf, String),
+
+    #[error("仓库 {0} 与用户目录 {1} 重叠；项目不能位于用户目录内，用户目录也不能包含项目")]
+    ProjectOverlapsDirectory(PathBuf, String),
 
     #[error("项目名不合法：{0}；只允许字母、数字、连字符和下划线，且不能以连字符开头")]
     InvalidProjectId(String),
@@ -59,14 +74,14 @@ pub enum GiftError {
     #[error("当前目录位于工作树 {0} 内；先退出该目录再删除")]
     CwdInsideWorktree(PathBuf),
 
-    #[error("项目 {0} 还有工具管理的工作树：{1}；先删除工作树再移除项目")]
+    #[error("项目 {0} 还有工具管理的工作树：{1}；先删除工作树，或显式使用 --force 仅移除登记")]
     ProjectHasWorktrees(String, String),
-
-    #[error("项目 {0} 还有链接工作树：{1}；迁移会破坏它们，先删除或移出")]
-    ProjectHasLinkedWorktrees(String, String),
 
     #[error("不能迁移子模块检出：{0}；子模块的 Git 元数据属于父仓库")]
     CannotMigrateSubmodule(PathBuf),
+
+    #[error("不能迁移链接工作树 {0}；请从它的主检出登记并迁移整个仓库")]
+    CannotMigrateLinkedCheckout(PathBuf),
 
     #[error("不能把仓库移动到自身内部：{0} -> {1}")]
     MigrateIntoOwnSubdir(PathBuf, PathBuf),

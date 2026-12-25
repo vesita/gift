@@ -2,6 +2,7 @@
 name = "gift-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "任意 Git 仓库的项目与工作树控制核心"
 
