@@ -644,7 +644,6 @@ fn dir_commands_register_list_and_remove_without_touching_content() {
 fn gitflow_workflow_and_flow_commands_support_json() {
     let temp = TempDir::new().expect("临时目录");
     let repo = make_repo(temp.path(), "product", "main");
-    git(&repo, &["branch", "develop"]);
     let control = temp.path().join("control");
     gift(&["init", control.to_str().expect("UTF-8 路径")])
         .assert()
@@ -660,6 +659,17 @@ fn gitflow_workflow_and_flow_commands_support_json() {
     ])
     .assert()
     .success();
+    assert_eq!(git(&repo, &["branch", "--list", "develop"]), "develop");
+    let show = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "show",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(show[0]["project"]["workflow"], "gitflow");
+    assert_eq!(show[0]["project"]["develop_branch"], "develop");
 
     let project = json_stdout(&[
         "--root",

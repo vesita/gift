@@ -56,7 +56,7 @@ ownership = "managed"
 remote = "origin"
 default_branch = "main"
 worktree_root = "worktrees/demo"
-# 可选；不写等价于 trunk
+# 可选；不写等价于 gitflow
 workflow = "gitflow"
 develop_branch = "develop"
 
@@ -137,8 +137,8 @@ path = "misc"
 
 ## Gitflow 工作流
 
-- `workflow` 缺省为 `trunk`；`gitflow` 时生产分支是项目的 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`）；
-- 启用 Gitflow 时要求 `develop` 分支已存在（本地或远端）；切换回 `trunk` 会清空 `develop_branch`；
+- `workflow` 缺省为 `gitflow`；生产分支是项目的 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`）；显式 `trunk` 才退出；
+- 缺少 `develop` 时从远端 `develop` 或生产分支自动创建；切换回 `trunk` 会清空 `develop_branch`；
 - `flow_add` 只负责创建分支和工作树：`feature/*`、`release/*` 从 `develop` 开始，`hotfix/*` 从生产分支开始；
 - 分支名可传短名称或完整前缀名；目标分支已存在时拒绝，不覆盖；
 - `worktree add --from` 解析起点时按「本地分支 → 远端分支 `<remote>/<branch>` → 可解析的 Tag/提交」顺序处理，避免只存在远端的分支无法作为起点；

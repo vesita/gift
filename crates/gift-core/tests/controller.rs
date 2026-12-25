@@ -197,56 +197,106 @@ fn gitflow_flow_creates_feature_release_hotfix_from_expected_bases() {
 }
 
 #[test]
-fn gitflow_requires_develop_and_enabled_workflow() {
+fn default_workflow_is_gitflow_and_creates_develop() {
     let temp = TempDir::new().expect("临时目录");
     let repo = make_repo(temp.path(), "product", "main");
     let other = make_repo(temp.path(), "other", "main");
+    let custom = make_repo(temp.path(), "custom", "main");
     let mut control = init_control(&temp);
     control
         .add_project(&repo, ProjectOptions::default())
         .expect("登记项目");
-
-    let error = control
-        .set_project_workflow("product", Workflow::Gitflow, Some("develop"))
-        .expect_err("缺少 develop 时应失败");
-    assert!(matches!(error, GiftError::GitflowBranchMissing { .. }));
+    let project = control.project("product").expect("项目");
+    assert_eq!(project.workflow, Workflow::Gitflow);
+    assert_eq!(project.develop_branch.as_deref(), Some("develop"));
     assert_eq!(
-        control.project("product").expect("项目").workflow,
-        Workflow::Trunk
+        git(&repo, &["rev-parse", "develop"]),
+        git(&repo, &["rev-parse", "main"])
     );
 
+    control
+        .add_project(
+            &other,
+            ProjectOptions {
+                workflow: Some(Workflow::Trunk),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("登记 trunk 项目");
+    let other_project = control.project("other").expect("trunk 项目");
+    assert_eq!(other_project.workflow, Workflow::Trunk);
+    assert!(other_project.develop_branch.is_none());
+    assert_eq!(git(&other, &["branch", "--list", "develop"]), "");
     let error = control
-        .flow_add("product", FlowKind::Feature, "login")
-        .expect_err("未启用 Gitflow 时应失败");
+        .flow_add("other", FlowKind::Feature, "login")
+        .expect_err("trunk 项目不应使用 flow");
     assert!(matches!(error, GiftError::WorkflowNotGitflow(_)));
-
-    let error = control
-        .add_project(
-            &other,
-            ProjectOptions {
-                workflow: Some(Workflow::Gitflow),
-                ..ProjectOptions::default()
-            },
-        )
-        .expect_err("登记时缺少 develop 应失败");
-    assert!(matches!(error, GiftError::GitflowBranchMissing { .. }));
-    let error = control
-        .add_project(
-            &other,
-            ProjectOptions {
-                develop_branch: Some("develop".to_owned()),
-                ..ProjectOptions::default()
-            },
-        )
-        .expect_err("develop 分支只能用于 Gitflow");
-    assert!(matches!(error, GiftError::Other(_)));
-    assert!(
-        control
-            .projects()
-            .expect("项目列表")
-            .iter()
-            .all(|project| project.id != "other")
+    let project = control
+        .set_project_workflow("other", Workflow::Gitflow, Some("develop"))
+        .expect("启用 Gitflow 时应自动创建 develop");
+    assert_eq!(project.workflow, Workflow::Gitflow);
+    assert_eq!(project.develop_branch.as_deref(), Some("develop"));
+    assert_eq!(
+        git(&other, &["rev-parse", "develop"]),
+        git(&other, &["rev-parse", "main"])
     );
+
+    control
+        .add_project(
+            &custom,
+            ProjectOptions {
+                develop_branch: Some("integration".to_owned()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("默认 Gitflow 可自定义 develop 分支");
+    let custom_project = control.project("custom").expect("自定义项目");
+    assert_eq!(custom_project.workflow, Workflow::Gitflow);
+    assert_eq!(
+        custom_project.develop_branch.as_deref(),
+        Some("integration")
+    );
+    assert_eq!(
+        git(&custom, &["branch", "--list", "integration"]),
+        "integration"
+    );
+
+    let project = control
+        .set_project_workflow("product", Workflow::Trunk, None)
+        .expect("关闭 Gitflow");
+    assert_eq!(project.workflow, Workflow::Trunk);
+    assert!(project.develop_branch.is_none());
+    let project = control
+        .set_project_workflow("product", Workflow::Gitflow, None)
+        .expect("重新启用 Gitflow");
+    assert_eq!(project.workflow, Workflow::Gitflow);
+    assert_eq!(project.develop_branch.as_deref(), Some("develop"));
+}
+
+#[test]
+fn flow_creates_missing_develop_before_creating_branch() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    git(&repo, &["branch", "-D", "develop"]);
+    assert_eq!(git(&repo, &["branch", "--list", "develop"]), "");
+
+    let feature = control
+        .flow_add("product", FlowKind::Feature, "login")
+        .expect("flow 应先补 develop");
+    assert_eq!(git(&repo, &["branch", "--list", "develop"]), "develop");
+    assert_eq!(
+        git(&repo, &["rev-parse", "develop"]),
+        git(&repo, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git(&repo, &["rev-parse", "feature/login"]),
+        git(&repo, &["rev-parse", "develop"])
+    );
+    assert_eq!(feature.base, "develop");
 }
 
 #[test]
