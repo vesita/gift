@@ -39,7 +39,7 @@ workhub/
   misc/                  # 示例：用户自由管理目录
 ```
 
-- `.gift/projects.toml` 是意图清单，只记录项目登记和项目级配置。
+- `.gift/projects.toml` 是意图清单，记录项目、项目组和任务的登记；不保存 Git 运行态缓存。
 - `projects/` 是 managed 项目的主检出。
 - `worktrees/` 是工具创建的工作树；`worktrees/<项目>/` 是该项目的 `worktree_root`。
 - 其他根目录内容由用户自由管理；gift 不扫描、不移动、不删除。`gift dir` 可以把其中的现有目录登记到清单，便于声明和 `doctor` 检查。
@@ -63,6 +63,15 @@ feature_prefix = "feat/" # 可选，缺省 feature/
 
 [directories.misc]
 path = "misc"
+
+[groups.product]
+projects = ["demo", "other"]
+
+[tasks.login]
+worktrees = [
+  { project = "demo", branch = "feat/login" },
+  { project = "other", branch = "feat/login" },
+]
 ```
 
 `ownership`：
@@ -71,6 +80,8 @@ path = "misc"
 - `managed`：由 `project clone` 或 `project migrate` 放到 `projects/<项目>`。
 
 `directories` 只记录用户目录的路径，gift 不管理其内容。登记要求目录已存在、位于控制目录内，且不与 `.gift/`、`projects/`、`worktrees/`、项目仓库或工作树重叠；项目也不能登记在用户目录内。未登记的根目录内容等价于 Git 的未跟踪文件：gift 不会触碰，登记只是显式声明。`gift dir remove` 只移除登记，不删除目录。
+
+`groups` 只保存项目关联，不改变项目路径；项目组名不能与项目、用户目录或任务重名。`tasks` 保存项目、分支和说明，`archived` 只影响展示；工作树是否存在、是否 managed、脏状态和进行中操作每次从 Git 读取。`task discover` 只扫描 managed 工作树并返回至少两个项目共享同名分支的候选，不写清单。`task create` 按各项目 Gitflow 前缀创建分支和工作树，任一项目失败时回滚本次创建的工作树和本地分支；`task archive/remove` 只修改登记，不删除工作树或分支。
 
 ## 清单是意图，Git 是事实
 
@@ -83,7 +94,7 @@ path = "misc"
 3. 原子替换目标文件；
 4. 尽力同步父目录（失败不改变已经落盘的事实）。
 
-清单加载会校验 `version` 和项目 ID；未知字段会被拒绝，避免静默丢数据。项目 ID 只允许字母、数字、`-` 和 `_`，且不能以 `-` 开头。
+清单加载会校验 `version`、项目 ID、项目组和任务的引用；未知字段会被拒绝，避免静默丢数据。名称只允许字母、数字、`-` 和 `_`，且不能以 `-` 开头。
 
 ## 锁模型
 

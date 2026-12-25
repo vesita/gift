@@ -9,8 +9,9 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use gift_core::{
     Controller, DirectoryOptions, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, GiftError,
-    GiftResult, MigrateResult, Ownership, ProjectOptions, ProjectStatus, ProjectSummary, Workflow,
-    WorktreeAddOptions, WorktreeInfo, find_root,
+    GiftResult, GroupSummary, MigrateResult, Ownership, ProjectOptions, ProjectStatus,
+    ProjectSummary, TaskCandidate, TaskStatus, TaskSummary, Workflow, WorktreeAddOptions,
+    WorktreeInfo, find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -54,6 +55,18 @@ enum Commands {
     Dir {
         #[command(subcommand)]
         command: DirCmd,
+    },
+
+    /// 登记、查看或移除项目组
+    Group {
+        #[command(subcommand)]
+        command: GroupCmd,
+    },
+
+    /// 发现、创建、关联和查看跨仓库任务
+    Task {
+        #[command(subcommand)]
+        command: TaskCmd,
     },
 
     /// 查看、创建或删除工作树
@@ -320,6 +333,124 @@ enum DirCmd {
     Remove {
         id: String,
         /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GroupCmd {
+    /// 把多个项目登记为一个逻辑项目组
+    Add {
+        id: String,
+        projects: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出项目组
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看项目组
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 只移除项目组登记；不删除项目或工作树
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FlowKindArg {
+    Feature,
+    Release,
+    Hotfix,
+}
+
+impl From<FlowKindArg> for FlowKind {
+    fn from(value: FlowKindArg) -> Self {
+        match value {
+            FlowKindArg::Feature => Self::Feature,
+            FlowKindArg::Release => Self::Release,
+            FlowKindArg::Hotfix => Self::Hotfix,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCmd {
+    /// 列出任务
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看任务及实时工作树状态
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 从现有 managed 工作树发现同名跨仓库候选
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 在多个项目创建 Gitflow 分支和工作树并登记任务
+    Create {
+        id: String,
+        projects: Vec<String>,
+        #[arg(long, value_enum, default_value = "feature")]
+        kind: FlowKindArg,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 把已有 managed 工作树登记为任务；不创建或移动工作树
+    Adopt {
+        id: String,
+        #[arg(long)]
+        branch: String,
+        projects: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 给已有任务增加一个项目工作树
+    Attach {
+        id: String,
+        project: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看一个或全部任务的实时工作树状态
+    Status {
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 归档任务；保留工作树和分支
+    Archive {
+        id: String,
+        #[arg(long)]
+        undo: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 只移除任务登记；不删除工作树或分支
+    Remove {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -680,6 +811,171 @@ fn run(cli: Cli) -> GiftResult<()> {
                 }
             }
         }
+        Commands::Group { command } => {
+            let root = resolve_root(cli.root)?;
+            let mut controller = Controller::open(&root)?;
+            match command {
+                GroupCmd::Add {
+                    id,
+                    projects,
+                    description,
+                    json,
+                } => {
+                    let group = controller.add_group(&id, description, projects)?;
+                    if json {
+                        print_json(&group)
+                    } else {
+                        print_group(&group);
+                        Ok(())
+                    }
+                }
+                GroupCmd::List { json } => {
+                    let groups = controller.groups()?;
+                    if json {
+                        print_json(&groups)
+                    } else {
+                        print_groups(&groups);
+                        Ok(())
+                    }
+                }
+                GroupCmd::Show { id, json } => {
+                    let group = controller.group(&id)?;
+                    if json {
+                        print_json(&group)
+                    } else {
+                        print_group(&group);
+                        Ok(())
+                    }
+                }
+                GroupCmd::Remove { id, json } => {
+                    controller.remove_group(&id)?;
+                    if json {
+                        print_json(&RemovedGroup { id, removed: true })
+                    } else {
+                        println!("已移除项目组登记: {id}（项目和内容未删除）");
+                        Ok(())
+                    }
+                }
+            }
+        }
+        Commands::Task { command } => {
+            let root = resolve_root(cli.root)?;
+            let mut controller = Controller::open(&root)?;
+            match command {
+                TaskCmd::List { json } => {
+                    let tasks = controller.tasks()?;
+                    if json {
+                        print_json(&tasks)
+                    } else {
+                        print_tasks(&tasks);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Show { id, json } => {
+                    let statuses = controller.task_status(Some(&id))?;
+                    let status = statuses
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| GiftError::TaskNotFound(id.clone()))?;
+                    if json {
+                        print_json(&status)
+                    } else {
+                        print_task_status(&status);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Discover { json } => {
+                    let candidates = controller.discover_tasks()?;
+                    if json {
+                        print_json(&candidates)
+                    } else {
+                        print_task_candidates(&candidates);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Create {
+                    id,
+                    projects,
+                    kind,
+                    description,
+                    json,
+                } => {
+                    let task = controller.create_task(&id, description, projects, kind.into())?;
+                    if json {
+                        print_json(&task)
+                    } else {
+                        print_task(&task);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Adopt {
+                    id,
+                    branch,
+                    projects,
+                    description,
+                    json,
+                } => {
+                    let task = controller.adopt_task(&id, &branch, projects, description)?;
+                    if json {
+                        print_json(&task)
+                    } else {
+                        print_task(&task);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Attach {
+                    id,
+                    project,
+                    branch,
+                    json,
+                } => {
+                    let task = controller.attach_task(&id, &project, &branch)?;
+                    if json {
+                        print_json(&task)
+                    } else {
+                        print_task(&task);
+                        Ok(())
+                    }
+                }
+                TaskCmd::Status { id, json } => {
+                    let statuses = controller.task_status(id.as_deref())?;
+                    if json {
+                        print_json(&statuses)
+                    } else {
+                        for status in &statuses {
+                            print_task_status(status);
+                        }
+                        Ok(())
+                    }
+                }
+                TaskCmd::Archive { id, undo, json } => {
+                    let task = controller.archive_task(&id, !undo)?;
+                    if json {
+                        print_json(&task)
+                    } else {
+                        println!(
+                            "{}任务: {}（工作树和分支未删除）",
+                            if task.archived {
+                                "已归档"
+                            } else {
+                                "已取消归档"
+                            },
+                            task.id
+                        );
+                        Ok(())
+                    }
+                }
+                TaskCmd::Remove { id, json } => {
+                    controller.remove_task(&id)?;
+                    if json {
+                        print_json(&RemovedTask { id, removed: true })
+                    } else {
+                        println!("已移除任务登记: {id}（工作树和分支未删除）");
+                        Ok(())
+                    }
+                }
+            }
+        }
         Commands::Worktree { command } => {
             let root = resolve_root(cli.root)?;
             let controller = Controller::open(&root)?;
@@ -889,6 +1185,18 @@ struct RemovedDirectory {
 }
 
 #[derive(serde::Serialize)]
+struct RemovedGroup {
+    id: String,
+    removed: bool,
+}
+
+#[derive(serde::Serialize)]
+struct RemovedTask {
+    id: String,
+    removed: bool,
+}
+
+#[derive(serde::Serialize)]
 struct WorktreePath {
     path: PathBuf,
 }
@@ -1031,6 +1339,97 @@ fn print_project(project: &ProjectSummary, indent: &str) {
     }
     println!("{indent}路径: {}", project.path.display());
     println!("{indent}工作树根: {}", project.worktree_root.display());
+}
+
+fn print_group(group: &GroupSummary) {
+    println!("项目组: {}", group.id);
+    if let Some(description) = &group.description {
+        println!("说明: {description}");
+    }
+    println!("项目: {}", group.projects.join(", "));
+}
+
+fn print_groups(groups: &[GroupSummary]) {
+    if groups.is_empty() {
+        println!("（没有已登记项目组）");
+        return;
+    }
+    println!("项目组\t项目\t说明");
+    for group in groups {
+        println!(
+            "{}\t{}\t{}",
+            group.id,
+            group.projects.join(","),
+            group.description.as_deref().unwrap_or("")
+        );
+    }
+}
+
+fn print_task(task: &TaskSummary) {
+    println!(
+        "任务: {}{}",
+        task.id,
+        if task.archived { "（已归档）" } else { "" }
+    );
+    if let Some(description) = &task.description {
+        println!("说明: {description}");
+    }
+    for row in &task.worktrees {
+        println!("  {}\t{}", row.project, row.branch);
+    }
+}
+
+fn print_tasks(tasks: &[TaskSummary]) {
+    if tasks.is_empty() {
+        println!("（没有已登记任务）");
+        return;
+    }
+    println!("任务\t项目\t分支\t状态");
+    for task in tasks {
+        for row in &task.worktrees {
+            println!(
+                "{}\t{}\t{}\t{}",
+                task.id,
+                row.project,
+                row.branch,
+                if task.archived { "已归档" } else { "活动" }
+            );
+        }
+    }
+}
+
+fn print_task_candidates(candidates: &[TaskCandidate]) {
+    if candidates.is_empty() {
+        println!("（没有发现跨仓库同名分支候选）");
+        return;
+    }
+    for candidate in candidates {
+        println!("候选任务: {}", candidate.branch);
+        for project in &candidate.projects {
+            println!("  {}\t{}", project.project, project.path.display());
+        }
+    }
+}
+
+fn print_task_status(status: &TaskStatus) {
+    print_task(&status.task);
+    for row in &status.worktrees {
+        let state = match (row.exists, row.dirty, row.operation_in_progress) {
+            (false, _, _) => "不存在",
+            (true, Some(true), _) => "有未提交改动",
+            (true, Some(false), true) => "有进行中操作",
+            (true, Some(false), false) => "干净",
+            (true, None, _) => "状态未知",
+        };
+        let managed = if row.managed { "managed" } else { "外部" };
+        println!("  {}\t{}\t{}\t{}", row.project, row.branch, state, managed);
+        if let Some(error) = &row.error {
+            println!("    错误: {error}");
+        }
+    }
+    for warning in &status.warnings {
+        println!("警告: {warning}");
+    }
 }
 
 fn print_migration(result: &MigrateResult) {

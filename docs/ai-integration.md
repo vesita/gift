@@ -59,6 +59,13 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 登记用户目录 | `gift --root <root> dir add <path> --json` | `DirectorySummary` |
 | 列出用户目录 | `gift --root <root> dir list --json` | `DirectorySummary[]` |
 | 移除用户目录登记 | `gift --root <root> dir remove <id> --json` | `RemovedDirectory` |
+| 登记项目组 | `gift --root <root> group add <id> <project...> --json` | `GroupSummary` |
+| 列出项目组 | `gift --root <root> group list --json` | `GroupSummary[]` |
+| 发现跨仓库任务 | `gift --root <root> task discover --json` | `TaskCandidate[]` |
+| 创建跨仓库任务 | `gift --root <root> task create <id> <project...> --json` | `TaskSummary` |
+| 关联已有工作树 | `gift --root <root> task adopt <id> <project...> --branch <branch> --json` | `TaskSummary` |
+| 查询任务状态 | `gift --root <root> task show <id> --json` | `TaskStatus` |
+| 归档任务 | `gift --root <root> task archive <id> --json` | `TaskSummary` |
 | 列出工作树 | `gift --root <root> worktree list <id> --json` | `WorktreeInfo[]` |
 | 创建工作树 | `gift --root <root> worktree add <id> <branch> --json` | `WorktreeInfo` |
 | 删除工作树 | `gift --root <root> worktree remove <id> <branch> --json` | `WorktreeInfo` |
@@ -82,6 +89,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `worktree prune` 实际执行时只处理工具管理范围内的 prunable 元数据；
 - `worktree rehome` 只调整工具管理工作树的路径；先 `--dry-run`，锁定/prunable/进行中/路径冲突会被拒绝，含子模块的工作树会同步修复元数据；
 - `worktree rehome` 只处理 `managed` 工作树，忽略外部工作树；`flow inspect` 只读，不会自动切换集成分支或前缀；
+- `task discover` 只读且只报告跨项目候选；`task adopt/attach` 只关联已有 managed 工作树；`task create` 失败时回滚本次创建的本地工作树和分支；`task archive/remove` 不删除工作树、分支或项目；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
 
 ## 错误处理

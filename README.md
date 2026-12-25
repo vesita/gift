@@ -163,6 +163,19 @@ gift [--root <控制目录>] flow hotfix <项目> <版本> [--json]
 gift [--root <控制目录>] dir add <目录> [--name <名>] [--json]
 gift [--root <控制目录>] dir list [--json]
 gift [--root <控制目录>] dir remove <名> [--json]
+gift [--root <控制目录>] group add <项目组> <项目...> [--description <说明>] [--json]
+gift [--root <控制目录>] group list [--json]
+gift [--root <控制目录>] group show <项目组> [--json]
+gift [--root <控制目录>] group remove <项目组> [--json]
+gift [--root <控制目录>] task discover [--json]
+gift [--root <控制目录>] task create <任务> <项目...> [--kind feature|release|hotfix] [--description <说明>] [--json]
+gift [--root <控制目录>] task adopt <任务> <项目...> --branch <分支> [--description <说明>] [--json]
+gift [--root <控制目录>] task attach <任务> <项目> --branch <分支> [--json]
+gift [--root <控制目录>] task list [--json]
+gift [--root <控制目录>] task show <任务> [--json]
+gift [--root <控制目录>] task status [任务] [--json]
+gift [--root <控制目录>] task archive <任务> [--undo] [--json]
+gift [--root <控制目录>] task remove <任务> [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
@@ -187,6 +200,37 @@ gift cd demo feat/login
 ```
 
 `gift worktree path` 输出绝对路径，适合 `cd "$(gift worktree path ...)"`；`gift cd` 由 `gift shell init` 提供的 shell 函数实现。
+
+## 项目组与跨仓库任务
+
+项目组只表达项目之间的逻辑关系，不移动仓库、不创建目录：
+
+```bash
+gift group add product demo api web
+gift group list
+```
+
+任务把多个仓库里的工作树关联为一次开发。它只保存项目、分支和说明，工作树事实仍从 Git 读取：
+
+```bash
+# 从现有 managed 工作树发现同名分支候选；只读，不自动登记
+gift task discover
+
+# 把已有 feat/login 工作树登记为任务
+gift task adopt login demo api --branch feat/login
+
+# 新建任务：在各项目按配置的 Gitflow 前缀创建分支和工作树
+gift task create payment demo web --kind feature
+
+# 后续补充仓库
+gift task attach payment api --branch feat/payment
+
+gift task show payment
+gift task status payment
+gift task archive payment
+```
+
+`task create` 在任一项目失败时会尝试回滚本次创建的工作树和本地分支，并报告无法回滚的步骤；不会修改已有工作树、分支或远端。`task archive`、`task remove` 只改任务登记，不删除工作树、分支或项目。`task discover` 只发现至少两个 managed 工作树共享同名分支的候选，登记前由用户确认。
 
 ## AI / 自动化集成
 

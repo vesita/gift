@@ -32,6 +32,12 @@
 | `gift dir add <path> ... --json` | `DirectorySummary` |
 | `gift dir list --json` | `DirectorySummary[]` |
 | `gift dir remove <id> --json` | `RemovedDirectory` |
+| `gift group add/list/show/remove ... --json` | `GroupSummary` / `GroupSummary[]` / `RemovedGroup` |
+| `gift task discover --json` | `TaskCandidate[]` |
+| `gift task create/adopt/attach/archive ... --json` | `TaskSummary` |
+| `gift task list --json` | `TaskSummary[]` |
+| `gift task show/status ... --json` | `TaskStatus` / `TaskStatus[]` |
+| `gift task remove ... --json` | `RemovedTask` |
 | `gift project list --json` | `ProjectSummary[]` |
 | `gift project show <id> --json` | `ProjectStatus[]` |
 | `gift worktree list <id> --json` | `WorktreeInfo[]` |
@@ -279,6 +285,8 @@
 - `git_version` 在 Git 不可用时省略；
 - `status` 取值：`ok`、`warn`、`error`；
 - `doctor` 有 `error` 时退出码为 `1`，但仍输出完整 JSON。
+
+`GroupSummary` 包含 `id`、可选 `description`、`projects`。`TaskSummary` 包含 `id`、可选 `description`、`archived` 和 `worktrees[]`（每项为 `project`、`branch`）。`TaskCandidate` 包含 `branch` 和 `projects[]`（`project`、`path`）。`TaskStatus` 包含 `task`、`worktrees[]` 和 `warnings[]`；工作树状态项包含 `project`、`branch`、可选 `path`、`exists`、`managed`、`dirty`、`operation_in_progress` 和可选 `error`。`task discover` 只返回至少两个 managed 项目共享同名分支的候选，不写清单。
 
 ## 兼容性
 

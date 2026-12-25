@@ -1,6 +1,6 @@
 //! 控制目录与项目生命周期：清单是意图，Git 是运行态事实。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -12,10 +12,11 @@ use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
     BranchCandidate, ChangeSummary, DirectoryEntry, DirectoryOptions, DirectorySummary,
-    DoctorCheck, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, InitResult,
-    MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry, ProjectOptions, ProjectStatus,
-    ProjectSummary, STATE_DIR, Workflow, WorktreeAddOptions, WorktreeInfo, WorktreeMove,
-    valid_project_id,
+    DoctorCheck, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, GroupEntry,
+    GroupSummary, InitResult, MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry,
+    ProjectOptions, ProjectStatus, ProjectSummary, STATE_DIR, TaskCandidate, TaskCandidateProject,
+    TaskEntry, TaskStatus, TaskSummary, TaskWorktree, TaskWorktreeStatus, Workflow,
+    WorktreeAddOptions, WorktreeInfo, WorktreeMove, valid_project_id,
 };
 use crate::repo;
 
@@ -265,6 +266,430 @@ impl Controller {
         manifest.save(&self.manifest_path())?;
         drop(_lock);
         Ok(())
+    }
+
+    pub fn groups(&self) -> GiftResult<Vec<GroupSummary>> {
+        Ok(self
+            .reload_manifest()?
+            .groups
+            .into_iter()
+            .map(|(id, entry)| group_summary(id, &entry))
+            .collect())
+    }
+
+    pub fn group(&self, id: &str) -> GiftResult<GroupSummary> {
+        let manifest = self.reload_manifest()?;
+        let entry = manifest
+            .groups
+            .get(id)
+            .ok_or_else(|| GiftError::GroupNotFound(id.to_string()))?;
+        Ok(group_summary(id.to_string(), entry))
+    }
+
+    /// 登记项目组；只保存项目关联，不移动或修改任何仓库。
+    pub fn add_group(
+        &mut self,
+        id: &str,
+        description: Option<String>,
+        projects: Vec<String>,
+    ) -> GiftResult<GroupSummary> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        validate_project_id(id)?;
+        if manifest
+            .groups
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            return Err(GiftError::GroupExists(id.to_string()));
+        }
+        ensure_name_available(&manifest, id, "group")?;
+        if projects.is_empty() {
+            return Err(GiftError::Other("项目组至少需要一个项目".to_string()));
+        }
+        let mut seen = BTreeSet::new();
+        for project in &projects {
+            if !manifest.projects.contains_key(project) {
+                return Err(GiftError::ProjectNotFound(project.clone()));
+            }
+            if !seen.insert(project.as_str()) {
+                return Err(GiftError::Other(format!(
+                    "项目组 {id} 重复引用项目 {project}"
+                )));
+            }
+        }
+        manifest.groups.insert(
+            id.to_string(),
+            GroupEntry {
+                description: normalize_description(description),
+                projects,
+            },
+        );
+        manifest.save(&self.manifest_path())?;
+        drop(_lock);
+        self.group(id)
+    }
+
+    pub fn remove_group(&mut self, id: &str) -> GiftResult<()> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        if manifest.groups.remove(id).is_none() {
+            return Err(GiftError::GroupNotFound(id.to_string()));
+        }
+        manifest.save(&self.manifest_path())?;
+        Ok(())
+    }
+
+    pub fn tasks(&self) -> GiftResult<Vec<TaskSummary>> {
+        Ok(self
+            .reload_manifest()?
+            .tasks
+            .into_iter()
+            .map(|(id, entry)| task_summary(id, &entry))
+            .collect())
+    }
+
+    pub fn task(&self, id: &str) -> GiftResult<TaskSummary> {
+        let manifest = self.reload_manifest()?;
+        let entry = manifest
+            .tasks
+            .get(id)
+            .ok_or_else(|| GiftError::TaskNotFound(id.to_string()))?;
+        Ok(task_summary(id.to_string(), entry))
+    }
+
+    /// 从现有 managed 工作树发现同名分支的跨仓库候选，不写清单。
+    pub fn discover_tasks(&self) -> GiftResult<Vec<TaskCandidate>> {
+        let mut by_branch: BTreeMap<String, Vec<TaskCandidateProject>> = BTreeMap::new();
+        for project in self.projects()? {
+            for row in self.worktree_topology(&project)? {
+                if row.primary || row.bare || !row.managed {
+                    continue;
+                }
+                let Some(branch) = row.branch else {
+                    continue;
+                };
+                by_branch
+                    .entry(branch)
+                    .or_default()
+                    .push(TaskCandidateProject {
+                        project: project.id.clone(),
+                        path: row.path,
+                    });
+            }
+        }
+        Ok(by_branch
+            .into_iter()
+            .filter(|(_, projects)| projects.len() >= 2)
+            .map(|(branch, projects)| TaskCandidate { branch, projects })
+            .collect())
+    }
+
+    /// 把现有 managed 工作树登记为任务；不创建、移动或删除工作树。
+    pub fn adopt_task(
+        &mut self,
+        id: &str,
+        branch: &str,
+        projects: Vec<String>,
+        description: Option<String>,
+    ) -> GiftResult<TaskSummary> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        validate_project_id(id)?;
+        if manifest
+            .tasks
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            return Err(GiftError::TaskExists(id.to_string()));
+        }
+        ensure_name_available(&manifest, id, "task")?;
+        if projects.is_empty() {
+            return Err(GiftError::Other("任务至少需要关联一个项目".to_string()));
+        }
+        let mut seen = BTreeSet::new();
+        let mut worktrees = Vec::new();
+        for project_id in &projects {
+            if !seen.insert(project_id.as_str()) {
+                return Err(GiftError::Other(format!(
+                    "任务 {id} 重复引用项目 {project_id}"
+                )));
+            }
+            let project = self.project(project_id)?;
+            let found = self
+                .worktree_topology(&project)?
+                .into_iter()
+                .find(|row| row.branch.as_deref() == Some(branch) && row.managed && !row.primary)
+                .ok_or_else(|| {
+                    GiftError::WorktreeNotFound(project_id.clone(), branch.to_string())
+                })?;
+            if !found.managed {
+                return Err(GiftError::WorktreeNotManaged(found.path));
+            }
+            worktrees.push(TaskWorktree {
+                project: project_id.clone(),
+                branch: branch.to_string(),
+            });
+        }
+        manifest.tasks.insert(
+            id.to_string(),
+            TaskEntry {
+                description: normalize_description(description),
+                worktrees,
+                archived: false,
+            },
+        );
+        manifest.save(&self.manifest_path())?;
+        drop(_lock);
+        self.task(id)
+    }
+
+    pub fn attach_task(
+        &mut self,
+        id: &str,
+        project_id: &str,
+        branch: &str,
+    ) -> GiftResult<TaskSummary> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        let task = manifest
+            .tasks
+            .get(id)
+            .cloned()
+            .ok_or_else(|| GiftError::TaskNotFound(id.to_string()))?;
+        if task
+            .worktrees
+            .iter()
+            .any(|row| row.project == project_id && row.branch == branch)
+        {
+            return Err(GiftError::Other(format!(
+                "任务 {id} 已关联 {project_id} / {branch}"
+            )));
+        }
+        let project = self.project(project_id)?;
+        let found = self
+            .worktree_topology(&project)?
+            .into_iter()
+            .find(|row| row.branch.as_deref() == Some(branch) && row.managed && !row.primary)
+            .ok_or_else(|| {
+                GiftError::WorktreeNotFound(project_id.to_string(), branch.to_string())
+            })?;
+        if !found.managed {
+            return Err(GiftError::WorktreeNotManaged(found.path));
+        }
+        manifest
+            .tasks
+            .get_mut(id)
+            .expect("任务存在")
+            .worktrees
+            .push(TaskWorktree {
+                project: project_id.to_string(),
+                branch: branch.to_string(),
+            });
+        manifest.save(&self.manifest_path())?;
+        drop(_lock);
+        self.task(id)
+    }
+
+    pub fn archive_task(&mut self, id: &str, archived: bool) -> GiftResult<TaskSummary> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        let task = manifest
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| GiftError::TaskNotFound(id.to_string()))?;
+        task.archived = archived;
+        manifest.save(&self.manifest_path())?;
+        drop(_lock);
+        self.task(id)
+    }
+
+    pub fn remove_task(&mut self, id: &str) -> GiftResult<()> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        if manifest.tasks.remove(id).is_none() {
+            return Err(GiftError::TaskNotFound(id.to_string()));
+        }
+        manifest.save(&self.manifest_path())?;
+        Ok(())
+    }
+
+    /// 为一个或多个项目创建 Gitflow 分支和工作树，并登记为同一个任务。
+    /// 任一项目失败时回滚本次创建的工作树和本地分支，不删除已有数据。
+    pub fn create_task(
+        &mut self,
+        id: &str,
+        description: Option<String>,
+        projects: Vec<String>,
+        kind: FlowKind,
+    ) -> GiftResult<TaskSummary> {
+        let _lock = self.lock_root()?;
+        let mut manifest = self.reload_manifest()?;
+        validate_project_id(id)?;
+        if manifest
+            .tasks
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            return Err(GiftError::TaskExists(id.to_string()));
+        }
+        ensure_name_available(&manifest, id, "task")?;
+        if projects.is_empty() {
+            return Err(GiftError::Other("任务至少需要关联一个项目".to_string()));
+        }
+        let mut seen = BTreeSet::new();
+        for project in &projects {
+            if !manifest.projects.contains_key(project) {
+                return Err(GiftError::ProjectNotFound(project.clone()));
+            }
+            if !seen.insert(project.as_str()) {
+                return Err(GiftError::Other(format!(
+                    "任务 {id} 重复引用项目 {project}"
+                )));
+            }
+        }
+        let mut created = Vec::new();
+        for project in &projects {
+            match self.flow_add(project, kind, id) {
+                Ok(result) => created.push(result),
+                Err(error) => {
+                    let rollback = self.rollback_created_flows(&created);
+                    return Err(combine_task_error(error, rollback));
+                }
+            }
+        }
+        let worktrees = created
+            .iter()
+            .map(|result| TaskWorktree {
+                project: result.project.clone(),
+                branch: result.branch.clone(),
+            })
+            .collect();
+        manifest.tasks.insert(
+            id.to_string(),
+            TaskEntry {
+                description: normalize_description(description),
+                worktrees,
+                archived: false,
+            },
+        );
+        if let Err(error) = manifest.save(&self.manifest_path()) {
+            let rollback = self.rollback_created_flows(&created);
+            return Err(combine_task_error(error, rollback));
+        }
+        drop(_lock);
+        self.task(id)
+    }
+
+    pub fn task_status(&self, id: Option<&str>) -> GiftResult<Vec<TaskStatus>> {
+        let tasks = match id {
+            Some(id) => vec![self.task(id)?],
+            None => self.tasks()?,
+        };
+        Ok(tasks
+            .into_iter()
+            .map(|task| self.status_for_task(task))
+            .collect())
+    }
+
+    fn status_for_task(&self, task: TaskSummary) -> TaskStatus {
+        let mut rows = Vec::new();
+        let mut warnings = Vec::new();
+        for relation in &task.worktrees {
+            let mut status = TaskWorktreeStatus {
+                project: relation.project.clone(),
+                branch: relation.branch.clone(),
+                path: None,
+                exists: false,
+                managed: false,
+                dirty: None,
+                operation_in_progress: false,
+                error: None,
+            };
+            match self.list_worktrees(&relation.project) {
+                Ok(worktrees) => match worktrees.into_iter().find(|row| {
+                    row.branch.as_deref() == Some(relation.branch.as_str()) && !row.primary
+                }) {
+                    Some(row) => {
+                        status.path = Some(row.path.clone());
+                        status.exists = row.path.exists();
+                        status.managed = row.managed;
+                        status.dirty = row.dirty;
+                        status.operation_in_progress = row.operation_in_progress;
+                        if !status.exists {
+                            warnings.push(format!(
+                                "{} / {} 的工作树不存在",
+                                relation.project, relation.branch
+                            ));
+                        } else if !status.managed {
+                            warnings.push(format!(
+                                "{} / {} 的工作树不在工具管理范围内",
+                                relation.project, relation.branch
+                            ));
+                        }
+                        if status.operation_in_progress {
+                            warnings.push(format!(
+                                "{} / {} 有进行中的 Git 操作",
+                                relation.project, relation.branch
+                            ));
+                        }
+                    }
+                    None => {
+                        status.error = Some("未找到对应工作树".to_string());
+                        warnings.push(format!(
+                            "{} / {} 的工作树不存在",
+                            relation.project, relation.branch
+                        ));
+                    }
+                },
+                Err(error) => {
+                    status.error = Some(error.to_string());
+                    warnings.push(format!(
+                        "{} / {} 状态读取失败：{error}",
+                        relation.project, relation.branch
+                    ));
+                }
+            }
+            rows.push(status);
+        }
+        TaskStatus {
+            task,
+            worktrees: rows,
+            warnings,
+        }
+    }
+
+    fn rollback_created_flows(&self, created: &[FlowResult]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for result in created.iter().rev() {
+            match self.worktree_remove(&result.project, &result.branch, false) {
+                Ok(_) => {
+                    let project = match self.project(&result.project) {
+                        Ok(project) => project,
+                        Err(error) => {
+                            errors.push(format!(
+                                "删除回滚分支 {} / {} 前读取项目失败：{error}",
+                                result.project, result.branch
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Err(error) =
+                        git::run_ok(&project.path, &["branch", "-D", &result.branch])
+                    {
+                        errors.push(format!(
+                            "删除回滚分支 {} / {} 失败：{error}",
+                            result.project, result.branch
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "移除回滚工作树 {} / {} 失败：{error}",
+                    result.project, result.branch
+                )),
+            }
+        }
+        errors
     }
 
     fn ensure_project_outside_directories(
@@ -2338,6 +2763,59 @@ fn ensure_unique(manifest: &Manifest, id: &str) -> GiftResult<()> {
         return Err(GiftError::NameInUse(id.to_string()));
     }
     Ok(())
+}
+
+fn ensure_name_available(manifest: &Manifest, id: &str, kind: &str) -> GiftResult<()> {
+    let used = manifest
+        .projects
+        .keys()
+        .chain(manifest.directories.keys())
+        .chain(manifest.groups.keys())
+        .chain(manifest.tasks.keys())
+        .any(|existing| existing.eq_ignore_ascii_case(id));
+    if used {
+        return Err(GiftError::NameInUse(format!("{id}（{kind}）")));
+    }
+    Ok(())
+}
+
+fn group_summary(id: String, entry: &GroupEntry) -> GroupSummary {
+    GroupSummary {
+        id,
+        description: entry.description.clone(),
+        projects: entry.projects.clone(),
+    }
+}
+
+fn task_summary(id: String, entry: &TaskEntry) -> TaskSummary {
+    TaskSummary {
+        id,
+        description: entry.description.clone(),
+        archived: entry.archived,
+        worktrees: entry.worktrees.clone(),
+    }
+}
+
+fn normalize_description(description: Option<String>) -> Option<String> {
+    description.and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn combine_task_error(error: GiftError, rollback_errors: Vec<String>) -> GiftError {
+    if rollback_errors.is_empty() {
+        error
+    } else {
+        GiftError::Other(format!(
+            "{error}；回滚任务创建时又出错：{}",
+            rollback_errors.join("；")
+        ))
+    }
 }
 
 fn ensure_unique_directory(manifest: &Manifest, id: &str) -> GiftResult<()> {
