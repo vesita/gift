@@ -12,7 +12,8 @@ pub use controller::{Controller, Project, find_root};
 pub use error::{GiftError, GiftResult};
 pub use model::{
     BranchCandidate, ChangeSummary, DirectoryOptions, DirectorySummary, DoctorCheck, DoctorReport,
-    DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, InitResult, MigrateResult, Ownership,
-    ProjectOptions, ProjectStatus, ProjectSummary, Workflow, WorktreeAddOptions, WorktreeInfo,
-    WorktreeMove,
+    DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, GroupSummary, InitResult, MigrateResult,
+    Ownership, ProjectOptions, ProjectStatus, ProjectSummary, TaskCandidate, TaskCandidateProject,
+    TaskStatus, TaskSummary, TaskWorktree, TaskWorktreeStatus, Workflow, WorktreeAddOptions,
+    WorktreeInfo, WorktreeMove,
 };

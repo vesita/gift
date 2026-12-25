@@ -834,6 +834,73 @@ fn gitflow_prefix_and_inspect_support_json() {
 }
 
 #[test]
+fn group_and_task_commands_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let one = make_repo(temp.path(), "one", "main");
+    let two = make_repo(temp.path(), "two", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    for (repo, name) in [(&one, "one"), (&two, "two")] {
+        gift(&[
+            "--root",
+            control.to_str().expect("UTF-8 路径"),
+            "project",
+            "add",
+            repo.to_str().expect("UTF-8 路径"),
+            "--name",
+            name,
+            "--feature-prefix",
+            "feat/",
+        ])
+        .assert()
+        .success();
+    }
+    let group = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "group",
+        "add",
+        "product",
+        "one",
+        "two",
+        "--json",
+    ]);
+    assert_eq!(group["projects"], serde_json::json!(["one", "two"]));
+    let task = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "create",
+        "login",
+        "one",
+        "two",
+        "--json",
+    ]);
+    assert_eq!(task["worktrees"].as_array().expect("关系数组").len(), 2);
+    assert_eq!(task["worktrees"][0]["branch"], "feat/login");
+    let discovered = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "discover",
+        "--json",
+    ]);
+    assert_eq!(discovered[0]["branch"], "feat/login");
+    let status = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "show",
+        "login",
+        "--json",
+    ]);
+    assert_eq!(status["worktrees"].as_array().expect("状态数组").len(), 2);
+    assert!(status["warnings"].as_array().expect("警告数组").is_empty());
+}
+
+#[test]
 fn self_bootstrap_registers_the_gift_repository() {
     let temp = TempDir::new().expect("临时目录");
     let control = temp.path().join("gift-hub");

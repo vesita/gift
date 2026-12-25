@@ -23,6 +23,18 @@ pub enum GiftError {
     #[error("项目 {0} 不存在；用 `gift project list` 查看已登记项目")]
     ProjectNotFound(String),
 
+    #[error("项目组 {0} 已存在；换一个名称或先移除登记")]
+    GroupExists(String),
+
+    #[error("项目组 {0} 不存在；用 `gift group list` 查看已登记项目组")]
+    GroupNotFound(String),
+
+    #[error("任务 {0} 已存在；换一个名称或先移除登记")]
+    TaskExists(String),
+
+    #[error("任务 {0} 不存在；用 `gift task list` 查看已登记任务")]
+    TaskNotFound(String),
+
     #[error("用户目录 {0} 已登记；换一个名称或先移除登记")]
     DirectoryExists(String),
 

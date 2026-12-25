@@ -1829,3 +1829,168 @@ fn stale_controller_cannot_add_worktree_after_project_removed() {
     assert!(matches!(error, GiftError::ProjectNotFound(_)));
     assert!(!remover.root().join("worktrees/product/feature").exists());
 }
+
+#[test]
+fn group_registration_validates_projects_and_removes_only_metadata() {
+    let temp = TempDir::new().expect("临时目录");
+    let one = make_repo(temp.path(), "one", "main");
+    let two = make_repo(temp.path(), "two", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&one, ProjectOptions::default())
+        .expect("登记 one");
+    control
+        .add_project(&two, ProjectOptions::default())
+        .expect("登记 two");
+
+    let group = control
+        .add_group(
+            "product",
+            Some(" Product 产品 ".to_string()),
+            vec!["one".to_string(), "two".to_string()],
+        )
+        .expect("登记项目组");
+    assert_eq!(group.description.as_deref(), Some("Product 产品"));
+    assert_eq!(group.projects, vec!["one", "two"]);
+    assert!(matches!(
+        control.add_group("product", None, vec!["one".to_string()]),
+        Err(GiftError::GroupExists(_))
+    ));
+    assert!(matches!(
+        control.add_group("bad", None, vec!["missing".to_string()]),
+        Err(GiftError::ProjectNotFound(_))
+    ));
+    control.remove_group("product").expect("移除项目组");
+    assert!(matches!(
+        control.group("product"),
+        Err(GiftError::GroupNotFound(_))
+    ));
+    assert!(one.is_dir() && two.is_dir());
+}
+
+#[test]
+fn task_discover_adopts_attaches_and_reports_status() {
+    let temp = TempDir::new().expect("临时目录");
+    let one = make_repo(temp.path(), "one", "main");
+    let two = make_repo(temp.path(), "two", "main");
+    let three = make_repo(temp.path(), "three", "main");
+    let mut control = init_control(&temp);
+    for repo in [&one, &two, &three] {
+        control
+            .add_project(repo, ProjectOptions::default())
+            .expect("登记项目");
+        git(repo, &["branch", "feat/shared"]);
+    }
+    for (project, repo) in [("one", &one), ("two", &two)] {
+        let path = control
+            .root()
+            .join("worktrees")
+            .join(project)
+            .join("feat/shared");
+        fs::create_dir_all(path.parent().expect("父目录")).expect("创建工作树父目录");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                path.to_str().expect("路径"),
+                "feat/shared",
+            ],
+        );
+    }
+    let candidates = control.discover_tasks().expect("发现候选");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].branch, "feat/shared");
+    assert_eq!(candidates[0].projects.len(), 2);
+
+    let task = control
+        .adopt_task(
+            "shared",
+            "feat/shared",
+            vec!["one".to_string(), "two".to_string()],
+            Some("跨仓库任务".to_string()),
+        )
+        .expect("关联任务");
+    assert_eq!(task.worktrees.len(), 2);
+    assert_eq!(task.description.as_deref(), Some("跨仓库任务"));
+
+    let path = control.root().join("worktrees/three/feat/shared");
+    fs::create_dir_all(path.parent().expect("父目录")).expect("创建工作树父目录");
+    git(
+        &three,
+        &[
+            "worktree",
+            "add",
+            path.to_str().expect("路径"),
+            "feat/shared",
+        ],
+    );
+    let attached = control
+        .attach_task("shared", "three", "feat/shared")
+        .expect("追加项目");
+    assert_eq!(attached.worktrees.len(), 3);
+    let statuses = control.task_status(Some("shared")).expect("任务状态");
+    assert_eq!(statuses[0].worktrees.len(), 3);
+    assert!(statuses[0].warnings.is_empty());
+    let archived = control.archive_task("shared", true).expect("归档");
+    assert!(archived.archived);
+    control.remove_task("shared").expect("移除任务登记");
+    assert!(one.is_dir() && two.is_dir() && three.is_dir());
+}
+
+#[test]
+fn task_create_uses_prefixes_and_rolls_back_on_partial_failure() {
+    let temp = TempDir::new().expect("临时目录");
+    let one = make_repo(temp.path(), "one", "main");
+    let two = make_repo(temp.path(), "two", "main");
+    let three = make_repo(temp.path(), "three", "main");
+    let mut control = init_control(&temp);
+    for repo in [&one, &two] {
+        control
+            .add_project(
+                repo,
+                ProjectOptions {
+                    feature_prefix: Some("feat/".to_string()),
+                    ..ProjectOptions::default()
+                },
+            )
+            .expect("登记 Gitflow 项目");
+    }
+    control
+        .add_project(
+            &three,
+            ProjectOptions {
+                workflow: Some(Workflow::Trunk),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("登记 trunk 项目");
+    let task = control
+        .create_task(
+            "login",
+            None,
+            vec!["one".to_string(), "two".to_string()],
+            FlowKind::Feature,
+        )
+        .expect("创建任务");
+    assert_eq!(task.worktrees.len(), 2);
+    assert!(task.worktrees.iter().all(|row| row.branch == "feat/login"));
+    assert!(control.root().join("worktrees/one/feat/login").is_dir());
+    assert!(control.root().join("worktrees/two/feat/login").is_dir());
+
+    let error = control
+        .create_task(
+            "broken",
+            None,
+            vec!["one".to_string(), "three".to_string()],
+            FlowKind::Feature,
+        )
+        .expect_err("trunk 项目应使任务创建失败");
+    assert!(matches!(error, GiftError::WorkflowNotGitflow(_)));
+    assert!(!control.root().join("worktrees/one/feat/broken").exists());
+    assert!(git(&one, &["branch", "--list", "feat/broken"]).is_empty());
+    assert!(matches!(
+        control.task("broken"),
+        Err(GiftError::TaskNotFound(_))
+    ));
+}

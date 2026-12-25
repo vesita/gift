@@ -4,6 +4,8 @@
 
 ### 新增
 
+- 清单支持项目组（`groups`）和跨仓库任务（`tasks`）；新增 `gift group add/list/show/remove` 与 `gift task discover/create/adopt/attach/list/show/status/archive/remove`。任务关联保存项目、分支和说明，工作树状态实时读取 Git；`task create` 支持失败回滚，任务归档/移除不删除工作树或分支。
+
 - `worktree rehome` 严格只处理 `managed` 工作树，忽略控制目录外的外部工作树，并补充回归测试。
 - Gitflow 支持项目级 `feature_prefix`/`release_prefix`/`hotfix_prefix`（缺省 `feature/`、`release/`、`hotfix/`）；新增只读 `gift flow inspect` 提示候选集成分支与配置基点的差异。
 

@@ -84,12 +84,43 @@ pub struct DirectoryEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GroupEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWorktree {
+    pub project: String,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub worktrees: Vec<TaskWorktree>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectEntry>,
     #[serde(default)]
     pub directories: BTreeMap<String, DirectoryEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, GroupEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, TaskEntry>,
 }
 
 impl Default for Manifest {
@@ -98,6 +129,8 @@ impl Default for Manifest {
             version: MANIFEST_VERSION,
             projects: BTreeMap::new(),
             directories: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            tasks: BTreeMap::new(),
         }
     }
 }
@@ -130,6 +163,74 @@ impl Manifest {
                 return Err(GiftError::Manifest(format!(
                     "清单中的名称同时用于项目和用户目录：{id}；请改用不同的名称"
                 )));
+            }
+        }
+        for (id, group) in &manifest.groups {
+            if !valid_project_id(id) {
+                return Err(GiftError::Manifest(format!("清单中的项目组名不合法：{id}")));
+            }
+            if manifest.projects.contains_key(id)
+                || manifest.directories.contains_key(id)
+                || manifest.tasks.contains_key(id)
+            {
+                return Err(GiftError::Manifest(format!(
+                    "清单中的名称 {id} 被项目、用户目录、项目组或任务重复使用"
+                )));
+            }
+            if group.projects.is_empty() {
+                return Err(GiftError::Manifest(format!("项目组 {id} 没有项目")));
+            }
+            for project in &group.projects {
+                if !manifest.projects.contains_key(project) {
+                    return Err(GiftError::Manifest(format!(
+                        "项目组 {id} 引用了不存在的项目 {project}"
+                    )));
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for project in &group.projects {
+                if !seen.insert(project) {
+                    return Err(GiftError::Manifest(format!(
+                        "项目组 {id} 重复引用项目 {project}"
+                    )));
+                }
+            }
+        }
+        for (id, task) in &manifest.tasks {
+            if !valid_project_id(id) {
+                return Err(GiftError::Manifest(format!("清单中的任务名不合法：{id}")));
+            }
+            if manifest.projects.contains_key(id)
+                || manifest.directories.contains_key(id)
+                || manifest.groups.contains_key(id)
+            {
+                return Err(GiftError::Manifest(format!(
+                    "清单中的名称 {id} 被项目、用户目录、项目组或任务重复使用"
+                )));
+            }
+            if task.worktrees.is_empty() {
+                return Err(GiftError::Manifest(format!("任务 {id} 没有关联工作树")));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for row in &task.worktrees {
+                if !manifest.projects.contains_key(&row.project) {
+                    return Err(GiftError::Manifest(format!(
+                        "任务 {id} 引用了不存在的项目 {}",
+                        row.project
+                    )));
+                }
+                if row.branch.is_empty() {
+                    return Err(GiftError::Manifest(format!(
+                        "任务 {id} 的项目 {} 没有分支名",
+                        row.project
+                    )));
+                }
+                if !seen.insert((row.project.as_str(), row.branch.as_str())) {
+                    return Err(GiftError::Manifest(format!(
+                        "任务 {id} 重复引用 {} / {}",
+                        row.project, row.branch
+                    )));
+                }
             }
         }
         Ok(manifest)
@@ -256,6 +357,56 @@ pub struct FlowDiagnosis {
 pub struct DirectorySummary {
     pub id: String,
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupSummary {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskSummary {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub archived: bool,
+    pub worktrees: Vec<TaskWorktree>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskCandidate {
+    pub branch: String,
+    pub projects: Vec<TaskCandidateProject>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskCandidateProject {
+    pub project: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskWorktreeStatus {
+    pub project: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    pub exists: bool,
+    pub managed: bool,
+    pub dirty: Option<bool>,
+    pub operation_in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskStatus {
+    pub task: TaskSummary,
+    pub worktrees: Vec<TaskWorktreeStatus>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
