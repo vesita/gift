@@ -410,6 +410,65 @@ pub struct TaskStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CurrentLocation {
+    pub project: String,
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub primary: bool,
+    pub managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceContext {
+    pub root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<CurrentLocation>,
+    pub projects: Vec<ProjectSummary>,
+    pub groups: Vec<GroupSummary>,
+    pub tasks: Vec<TaskSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnsureResult {
+    /// true 表示本次新建了工作树；已有 managed 工作树时为 false。
+    pub created: bool,
+    pub worktree: WorktreeInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskCheckWorktree {
+    pub project: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    pub exists: bool,
+    pub managed: bool,
+    pub dirty: Option<bool>,
+    pub conflicted: usize,
+    pub operation_in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskCheck {
+    pub task: TaskSummary,
+    pub ok: bool,
+    pub worktrees: Vec<TaskCheckWorktree>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub branch: Option<String>,

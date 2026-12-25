@@ -901,6 +901,124 @@ fn group_and_task_commands_support_json() {
 }
 
 #[test]
+fn here_context_jump_ensure_and_task_check_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "one", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "one",
+        "--feature-prefix",
+        "feat/",
+    ])
+    .assert()
+    .success();
+    let task = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "create",
+        "login",
+        "one",
+        "--json",
+    ]);
+    let branch = task["worktrees"][0]["branch"].as_str().expect("任务分支");
+    assert_eq!(branch, "feat/login");
+    let worktree = control.join("worktrees/one/feat/login");
+    let output = gift(&["here", "--json"])
+        .current_dir(&worktree)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let here: Value = serde_json::from_slice(&output).expect("here JSON");
+    assert_eq!(here["data"]["project"], "one");
+    assert_eq!(here["data"]["task"], "login");
+
+    let output = gift(&["context", "--json"])
+        .current_dir(&worktree)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let context: Value = serde_json::from_slice(&output).expect("context JSON");
+    assert_eq!(context["data"]["current"]["branch"], "feat/login");
+    assert_eq!(context["data"]["tasks"][0]["id"], "login");
+
+    let jump = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "jump",
+        "login",
+        "one",
+        "--json",
+    ]);
+    assert_eq!(
+        jump["path"],
+        worktree
+            .canonicalize()
+            .expect("工作树路径")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+    let ensure = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "ensure",
+        "one",
+        "feat/login",
+        "--json",
+    ]);
+    assert_eq!(ensure["created"], false);
+    let new_worktree = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "ensure",
+        "one",
+        "feat/second",
+        "--from",
+        "main",
+        "--json",
+    ]);
+    assert_eq!(new_worktree["created"], true);
+
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "check",
+        "login",
+        "--json",
+    ])
+    .assert()
+    .success();
+    write(&worktree.join("dirty.txt"), "dirty\n");
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "task",
+        "check",
+        "login",
+        "--json",
+    ])
+    .assert()
+    .failure()
+    .stdout(predicate::str::contains("\"ok\": false"));
+}
+
+#[test]
 fn self_bootstrap_registers_the_gift_repository() {
     let temp = TempDir::new().expect("临时目录");
     let control = temp.path().join("gift-hub");
