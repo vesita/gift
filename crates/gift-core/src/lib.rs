@@ -11,7 +11,8 @@ pub mod repo;
 pub use controller::{Controller, Project, find_root};
 pub use error::{GiftError, GiftResult};
 pub use model::{
-    ChangeSummary, DirectoryOptions, DirectorySummary, DoctorCheck, DoctorReport, DoctorStatus,
-    FlowKind, FlowResult, InitResult, MigrateResult, Ownership, ProjectOptions, ProjectStatus,
-    ProjectSummary, Workflow, WorktreeAddOptions, WorktreeInfo, WorktreeMove,
+    BranchCandidate, ChangeSummary, DirectoryOptions, DirectorySummary, DoctorCheck, DoctorReport,
+    DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, InitResult, MigrateResult, Ownership,
+    ProjectOptions, ProjectStatus, ProjectSummary, Workflow, WorktreeAddOptions, WorktreeInfo,
+    WorktreeMove,
 };

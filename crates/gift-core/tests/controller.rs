@@ -536,6 +536,103 @@ fn rehome_moves_legacy_tilde_worktree_to_branch_path() {
 }
 
 #[test]
+fn rehome_ignores_external_worktrees() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let outside = temp.path().join("outside");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/out",
+            outside.to_str().expect("UTF-8 路径"),
+        ],
+    );
+    let dry = control.rehome_worktrees("product", true).expect("dry-run");
+    assert!(dry.is_empty());
+    let moved = control.rehome_worktrees("product", false).expect("rehome");
+    assert!(moved.is_empty());
+    assert!(outside.is_dir());
+    assert!(!control.root().join("worktrees/product/feat/out").exists());
+}
+
+#[test]
+fn flow_uses_configured_prefix_and_accepts_prefixed_name() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(
+            &repo,
+            ProjectOptions {
+                feature_prefix: Some("feat/".to_string()),
+                ..ProjectOptions::default()
+            },
+        )
+        .expect("登记项目");
+    let feature = control
+        .flow_add("product", FlowKind::Feature, "feat/login")
+        .expect("创建 feature");
+    assert_eq!(feature.branch, "feat/login");
+    assert!(
+        feature
+            .worktree
+            .path
+            .ends_with("worktrees/product/feat/login")
+    );
+
+    let error = control
+        .set_project_workflow_with_prefixes(
+            "product",
+            Workflow::Gitflow,
+            Some("develop"),
+            Some("feat"),
+            None,
+            None,
+        )
+        .expect_err("前缀必须以 / 结尾");
+    assert!(matches!(error, GiftError::Other(_)));
+}
+
+#[test]
+fn flow_inspect_reports_candidate_ahead_of_configured_integration() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "develop"]);
+    git(&repo, &["branch", "dev"]);
+    git(&repo, &["switch", "dev"]);
+    write(&repo.join("dev.txt"), "dev\n");
+    git(&repo, &["add", "dev.txt"]);
+    git(&repo, &["commit", "-qm", "feat: dev work"]);
+    git(&repo, &["switch", "main"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let diagnosis = control.flow_inspect("product").expect("诊断");
+    assert!(diagnosis.integration_exists);
+    let dev = diagnosis
+        .candidates
+        .iter()
+        .find(|candidate| candidate.name == "dev")
+        .expect("dev 候选");
+    assert_eq!(dev.ahead_of_integration, Some(1));
+    assert_eq!(dev.behind_integration, Some(0));
+    assert!(
+        diagnosis
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("领先 1 个提交"))
+    );
+}
+
+#[test]
 fn rehome_moves_submodule_worktree() {
     let temp = TempDir::new().expect("临时目录");
     let sub = make_repo(temp.path(), "sub", "main");

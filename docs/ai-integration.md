@@ -55,6 +55,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 创建 feature 工作树 | `gift --root <root> flow feature <id> <name> --json` | `FlowResult` |
 | 创建 release 工作树 | `gift --root <root> flow release <id> <version> --json` | `FlowResult` |
 | 创建 hotfix 工作树 | `gift --root <root> flow hotfix <id> <version> --json` | `FlowResult` |
+| 诊断 Gitflow 基点 | `gift --root <root> flow inspect <id> --json` | `FlowDiagnosis` |
 | 登记用户目录 | `gift --root <root> dir add <path> --json` | `DirectorySummary` |
 | 列出用户目录 | `gift --root <root> dir list --json` | `DirectorySummary[]` |
 | 移除用户目录登记 | `gift --root <root> dir remove <id> --json` | `RemovedDirectory` |
@@ -80,6 +81,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `dir add` 只登记已存在且不与项目/工作树重叠的目录；`dir remove` 只移除登记，不删除目录或内容；gift 永远不会修改用户目录内容；
 - `worktree prune` 实际执行时只处理工具管理范围内的 prunable 元数据；
 - `worktree rehome` 只调整工具管理工作树的路径；先 `--dry-run`，锁定/prunable/进行中/路径冲突会被拒绝，含子模块的工作树会同步修复元数据；
+- `worktree rehome` 只处理 `managed` 工作树，忽略外部工作树；`flow inspect` 只读，不会自动切换集成分支或前缀；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
 
 ## 错误处理

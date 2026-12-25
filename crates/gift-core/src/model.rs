@@ -67,6 +67,12 @@ pub struct ProjectEntry {
     pub workflow: Option<Workflow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub develop_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotfix_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +187,12 @@ pub struct ProjectSummary {
     pub workflow: Workflow,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub develop_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hotfix_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -212,6 +224,32 @@ pub struct FlowResult {
     pub branch: String,
     pub base: String,
     pub worktree: WorktreeInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchCandidate {
+    pub name: String,
+    pub local: bool,
+    pub remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead_of_integration: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind_integration: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowDiagnosis {
+    pub project: String,
+    pub workflow: Workflow,
+    pub production_branch: String,
+    pub integration_branch: String,
+    pub integration_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub production_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integration_commit: Option<String>,
+    pub candidates: Vec<BranchCandidate>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,6 +377,9 @@ pub struct ProjectOptions {
     pub default_branch: Option<String>,
     pub workflow: Option<Workflow>,
     pub develop_branch: Option<String>,
+    pub feature_prefix: Option<String>,
+    pub release_prefix: Option<String>,
+    pub hotfix_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

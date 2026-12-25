@@ -11,10 +11,11 @@ use rustix::fs::{FlockOperation, fcntl_lock};
 use crate::error::{GiftError, GiftResult};
 use crate::git;
 use crate::model::{
-    ChangeSummary, DirectoryEntry, DirectoryOptions, DirectorySummary, DoctorCheck, DoctorReport,
-    DoctorStatus, FlowKind, FlowResult, InitResult, MANIFEST_NAME, Manifest, MigrateResult,
-    Ownership, ProjectEntry, ProjectOptions, ProjectStatus, ProjectSummary, STATE_DIR, Workflow,
-    WorktreeAddOptions, WorktreeInfo, WorktreeMove, valid_project_id,
+    BranchCandidate, ChangeSummary, DirectoryEntry, DirectoryOptions, DirectorySummary,
+    DoctorCheck, DoctorReport, DoctorStatus, FlowDiagnosis, FlowKind, FlowResult, InitResult,
+    MANIFEST_NAME, Manifest, MigrateResult, Ownership, ProjectEntry, ProjectOptions, ProjectStatus,
+    ProjectSummary, STATE_DIR, Workflow, WorktreeAddOptions, WorktreeInfo, WorktreeMove,
+    valid_project_id,
 };
 use crate::repo;
 
@@ -33,6 +34,9 @@ pub struct Project {
     pub worktree_root: PathBuf,
     pub workflow: Workflow,
     pub develop_branch: Option<String>,
+    pub feature_prefix: Option<String>,
+    pub release_prefix: Option<String>,
+    pub hotfix_prefix: Option<String>,
 }
 
 impl Project {
@@ -46,6 +50,9 @@ impl Project {
             worktree_root: self.worktree_root.clone(),
             workflow: self.workflow,
             develop_branch: self.develop_branch.clone(),
+            feature_prefix: self.feature_prefix.clone(),
+            release_prefix: self.release_prefix.clone(),
+            hotfix_prefix: self.hotfix_prefix.clone(),
         }
     }
 }
@@ -345,6 +352,12 @@ impl Controller {
         ensure_unique(&manifest, &id)?;
         let (workflow, develop_branch) =
             normalize_workflow(options.workflow, options.develop_branch.as_deref())?;
+        let (feature_prefix, release_prefix, hotfix_prefix) = normalize_prefixes(
+            &info.root,
+            options.feature_prefix.as_deref(),
+            options.release_prefix.as_deref(),
+            options.hotfix_prefix.as_deref(),
+        )?;
         if let Some(develop) = &develop_branch {
             repo::validate_branch(&info.root, develop)?;
             ensure_develop_branch(
@@ -363,6 +376,9 @@ impl Controller {
             worktree_root: Some(default_worktree_root(&id)),
             workflow: workflow_entry(workflow),
             develop_branch,
+            feature_prefix,
+            release_prefix,
+            hotfix_prefix,
         };
         manifest.projects.insert(id.clone(), entry);
         manifest.save(&self.manifest_path())?;
@@ -421,6 +437,12 @@ impl Controller {
         )?;
         let (workflow, develop_branch) =
             normalize_workflow(options.workflow, options.develop_branch.as_deref())?;
+        let (feature_prefix, release_prefix, hotfix_prefix) = normalize_prefixes(
+            &clone_path,
+            options.feature_prefix.as_deref(),
+            options.release_prefix.as_deref(),
+            options.hotfix_prefix.as_deref(),
+        )?;
         if let Some(develop) = &develop_branch {
             repo::validate_branch(&clone_path, develop)?;
             ensure_develop_branch(
@@ -444,6 +466,9 @@ impl Controller {
             worktree_root: Some(default_worktree_root(&id)),
             workflow: workflow_entry(workflow),
             develop_branch,
+            feature_prefix,
+            release_prefix,
+            hotfix_prefix,
         };
         manifest.projects.insert(id.clone(), entry);
         if let Err(error) = manifest.save(&self.manifest_path()) {
@@ -467,6 +492,19 @@ impl Controller {
         workflow: Workflow,
         develop_branch: Option<&str>,
     ) -> GiftResult<Project> {
+        self.set_project_workflow_with_prefixes(id, workflow, develop_branch, None, None, None)
+    }
+
+    /// 设置工作流和 Gitflow 分支前缀；前缀省略时保留项目原值。
+    pub fn set_project_workflow_with_prefixes(
+        &mut self,
+        id: &str,
+        workflow: Workflow,
+        develop_branch: Option<&str>,
+        feature_prefix: Option<&str>,
+        release_prefix: Option<&str>,
+        hotfix_prefix: Option<&str>,
+    ) -> GiftResult<Project> {
         let _lock = self.lock_root()?;
         let mut manifest = self.reload_manifest()?;
         let entry = manifest
@@ -481,6 +519,18 @@ impl Controller {
             None
         };
         let (workflow, develop_branch) = normalize_workflow(Some(workflow), requested_develop)?;
+        let feature_prefix = normalize_prefix(
+            &project.path,
+            feature_prefix.or(entry.feature_prefix.as_deref()),
+        )?;
+        let release_prefix = normalize_prefix(
+            &project.path,
+            release_prefix.or(entry.release_prefix.as_deref()),
+        )?;
+        let hotfix_prefix = normalize_prefix(
+            &project.path,
+            hotfix_prefix.or(entry.hotfix_prefix.as_deref()),
+        )?;
         if let Some(develop) = &develop_branch {
             repo::validate_branch(&project.path, develop)?;
             ensure_develop_branch(
@@ -497,6 +547,9 @@ impl Controller {
             .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
         entry.workflow = workflow_entry(workflow);
         entry.develop_branch = develop_branch;
+        entry.feature_prefix = feature_prefix;
+        entry.release_prefix = release_prefix;
+        entry.hotfix_prefix = hotfix_prefix;
         manifest.save(&self.manifest_path())?;
         drop(_lock);
         self.project(id)
@@ -532,7 +585,8 @@ impl Controller {
                 branch: base,
             });
         }
-        let branch = flow_branch_name(&project.path, kind, name)?;
+        let prefix = flow_prefix(&project, kind);
+        let branch = flow_branch_name(&project.path, &prefix, name)?;
         let worktree = self.worktree_add(
             id,
             &branch,
@@ -547,6 +601,82 @@ impl Controller {
             branch,
             base,
             worktree,
+        })
+    }
+
+    /// 只读检查 Gitflow 配置和仓库中可能作为集成分支的现有分支。
+    pub fn flow_inspect(&self, id: &str) -> GiftResult<FlowDiagnosis> {
+        let project = self.project(id)?;
+        let integration = project
+            .develop_branch
+            .clone()
+            .unwrap_or_else(|| "develop".to_string());
+        let integration_commit = local_commit(&project.path, &integration)?;
+        let production_commit = local_commit(&project.path, &project.default_branch)?;
+        let mut candidates = Vec::new();
+        let mut warnings = Vec::new();
+        if project.workflow != Workflow::Gitflow {
+            warnings.push("项目未启用 Gitflow；feature/release 不会从集成分支开始".to_string());
+        }
+        if integration_commit.is_none() {
+            warnings.push(format!(
+                "集成分支 {integration} 不存在；feature/release 无法创建，先运行 gift project workflow"
+            ));
+        }
+        if production_commit.is_none() {
+            warnings.push(format!(
+                "生产分支 {} 不存在；hotfix 无法创建",
+                project.default_branch
+            ));
+        }
+        for name in ["dev", "develop", "development"] {
+            if name == integration {
+                continue;
+            }
+            let local = repo::local_branch_exists(&project.path, name)?;
+            let remote =
+                repo::remote_branch_exists(&project.path, project.remote.as_deref(), name)?;
+            if !local && !remote {
+                continue;
+            }
+            let (ahead_of_integration, behind_integration) =
+                if local && integration_commit.is_some() {
+                    let range = format!("{name}...{integration}");
+                    let output = git::text(
+                        &project.path,
+                        &["rev-list", "--left-right", "--count", &range],
+                    )?;
+                    let mut counts = output
+                        .split_whitespace()
+                        .map(|value| value.parse::<usize>().unwrap_or(0));
+                    (counts.next(), counts.next())
+                } else {
+                    (None, None)
+                };
+            if ahead_of_integration.is_some_and(|ahead| ahead > 0) {
+                warnings.push(format!(
+                    "候选集成分支 {name} 比配置的 {integration} 领先 {} 个提交；请确认 feature/release 起点，必要时设置 develop_branch = \"{name}\"",
+                    ahead_of_integration.unwrap_or(0)
+                ));
+            }
+            candidates.push(BranchCandidate {
+                name: name.to_string(),
+                local,
+                remote,
+                ahead_of_integration,
+                behind_integration,
+            });
+        }
+        Ok(FlowDiagnosis {
+            project: id.to_string(),
+            workflow: project.workflow,
+            production_branch: project.default_branch.clone(),
+            integration_branch: integration,
+            integration_exists: integration_commit.is_some(),
+            production_commit,
+            integration_commit,
+            candidates,
+            warnings,
         })
     }
 
@@ -1325,6 +1455,9 @@ fn project_from_entry(root: &Path, id: &str, entry: &ProjectEntry) -> GiftResult
         worktree_root: root.join(relative),
         workflow,
         develop_branch,
+        feature_prefix: entry.feature_prefix.clone(),
+        release_prefix: entry.release_prefix.clone(),
+        hotfix_prefix: entry.hotfix_prefix.clone(),
     })
 }
 
@@ -1382,7 +1515,7 @@ fn plan_worktree_rehome(
 ) -> GiftResult<Vec<WorktreeMove>> {
     let all_paths: Vec<PathBuf> = worktrees.iter().map(|row| row.path.clone()).collect();
     let mut moves: Vec<WorktreeMove> = Vec::new();
-    for row in worktrees.iter().filter(|row| !row.primary) {
+    for row in worktrees.iter().filter(|row| row.managed) {
         if row.bare {
             return Err(GiftError::Other(format!(
                 "bare 工作树 {} 不能调整路径",
@@ -2010,6 +2143,22 @@ fn branch_exists(repo: &Path, remote: Option<&str>, branch: &str) -> GiftResult<
     Ok(false)
 }
 
+fn local_commit(repo: &Path, branch: &str) -> GiftResult<Option<String>> {
+    if !repo::local_branch_exists(repo, branch)? {
+        return Ok(None);
+    }
+    let output = git::run_readonly(
+        repo,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout).trim().to_string(),
+    ))
+}
+
 fn resolve_start_ref(project: &Project, requested: &str) -> GiftResult<String> {
     resolve_ref(&project.path, project.remote.as_deref(), requested)
 }
@@ -2068,13 +2217,58 @@ fn ensure_develop_branch(
     Ok(())
 }
 
-fn flow_branch_name(repo: &Path, kind: FlowKind, name: &str) -> GiftResult<String> {
+fn flow_prefix(project: &Project, kind: FlowKind) -> String {
+    let configured = match kind {
+        FlowKind::Feature => project.feature_prefix.as_deref(),
+        FlowKind::Release => project.release_prefix.as_deref(),
+        FlowKind::Hotfix => project.hotfix_prefix.as_deref(),
+    };
+    configured
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}/", kind.prefix()))
+}
+
+fn normalize_prefix(repo: &Path, prefix: Option<&str>) -> GiftResult<Option<String>> {
+    let Some(prefix) = prefix else {
+        return Ok(None);
+    };
+    let prefix = prefix.trim();
+    if prefix.is_empty()
+        || !prefix.ends_with('/')
+        || prefix.starts_with('/')
+        || prefix.contains("//")
+        || prefix
+            .trim_end_matches('/')
+            .split('/')
+            .any(|part| part.is_empty())
+    {
+        return Err(GiftError::Other(format!(
+            "Gitflow 分支前缀不合法：{prefix:?}；前缀必须以 / 结尾且不能包含空路径段，例如 feat/"
+        )));
+    }
+    repo::validate_branch(repo, &format!("{prefix}probe"))?;
+    Ok(Some(prefix.to_string()))
+}
+
+fn normalize_prefixes(
+    repo: &Path,
+    feature: Option<&str>,
+    release: Option<&str>,
+    hotfix: Option<&str>,
+) -> GiftResult<(Option<String>, Option<String>, Option<String>)> {
+    Ok((
+        normalize_prefix(repo, feature)?,
+        normalize_prefix(repo, release)?,
+        normalize_prefix(repo, hotfix)?,
+    ))
+}
+
+fn flow_branch_name(repo: &Path, prefix: &str, name: &str) -> GiftResult<String> {
     let name = name.trim();
     if name.is_empty() {
         return Err(GiftError::InvalidBranch(name.to_string()));
     }
-    let prefix = format!("{}/", kind.prefix());
-    let branch = if name.starts_with(&prefix) {
+    let branch = if name.starts_with(prefix) {
         name.to_string()
     } else {
         format!("{prefix}{name}")

@@ -4,6 +4,9 @@
 
 ### 新增
 
+- `worktree rehome` 严格只处理 `managed` 工作树，忽略控制目录外的外部工作树，并补充回归测试。
+- Gitflow 支持项目级 `feature_prefix`/`release_prefix`/`hotfix_prefix`（缺省 `feature/`、`release/`、`hotfix/`）；新增只读 `gift flow inspect` 提示候选集成分支与配置基点的差异。
+
 - 工作树路径改为直接使用分支名并保留 `/` 目录层级（`feat/login` → `worktrees/<项目>/feat/login`），不再使用 `~` 转译；新增 `gift worktree rehome` 把旧 `~` 路径迁移到新路径，支持 `--dry-run`、含子模块的工作树和失败回滚。
 - 工作树路径增加前缀重叠保护：分支名与现有工作树目录不能互为前缀，冲突时拒绝创建。
 - Gitflow 成为默认工作流：清单支持 `workflow` 和 `develop_branch`；`workflow` 缺省 `gitflow`，显式 `trunk` 才退出；`project add/clone --workflow trunk` 和 `gift project workflow` 可切换。

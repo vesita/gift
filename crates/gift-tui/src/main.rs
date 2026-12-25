@@ -1380,6 +1380,9 @@ mod tests {
                 worktree_root: PathBuf::from("/tmp/worktrees/demo"),
                 workflow: Workflow::Trunk,
                 develop_branch: None,
+                feature_prefix: None,
+                release_prefix: None,
+                hotfix_prefix: None,
             },
             worktrees: vec![WorktreeInfo {
                 path: PathBuf::from("/tmp/worktrees/demo/feat/x"),

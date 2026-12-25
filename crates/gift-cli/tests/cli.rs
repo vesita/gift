@@ -790,6 +790,50 @@ fn worktree_rehome_supports_json() {
 }
 
 #[test]
+fn gitflow_prefix_and_inspect_support_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+        "--feature-prefix",
+        "feat/",
+    ])
+    .assert()
+    .success();
+    let feature = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "flow",
+        "feature",
+        "demo",
+        "feat/login",
+        "--json",
+    ]);
+    assert_eq!(feature["branch"], "feat/login");
+    assert!(control.join("worktrees/demo/feat/login").is_dir());
+    let diagnosis = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "flow",
+        "inspect",
+        "demo",
+        "--json",
+    ]);
+    assert_eq!(diagnosis["integration_branch"], "develop");
+    assert_eq!(diagnosis["integration_exists"], true);
+}
+
+#[test]
 fn self_bootstrap_registers_the_gift_repository() {
     let temp = TempDir::new().expect("临时目录");
     let control = temp.path().join("gift-hub");

@@ -28,6 +28,7 @@
 | `gift flow feature <id> <name> --json` | `FlowResult` |
 | `gift flow release <id> <version> --json` | `FlowResult` |
 | `gift flow hotfix <id> <version> --json` | `FlowResult` |
+| `gift flow inspect <id> --json` | `FlowDiagnosis` |
 | `gift dir add <path> ... --json` | `DirectorySummary` |
 | `gift dir list --json` | `DirectorySummary[]` |
 | `gift dir remove <id> --json` | `RemovedDirectory` |
@@ -153,6 +154,10 @@
 - `base`：实际起点分支（feature/release 为 `develop`，hotfix 为生产分支）；
 - `worktree`：创建出的工作树，字段同 `WorktreeInfo`；
 - 该命令只创建分支和工作树，不执行合并、Tag 或删除分支。
+
+### FlowDiagnosis
+
+`gift flow inspect <id> --json` 返回 `project`、`workflow`、`production_branch`、`integration_branch`、`integration_exists`、可选提交 ID、`candidates`（`name`、`local`、`remote`、可选 `ahead_of_integration`/`behind_integration`）和 `warnings`。该命令只读，不修改清单或分支。
 
 ### InitResult
 
