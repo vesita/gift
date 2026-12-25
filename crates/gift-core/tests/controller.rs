@@ -172,7 +172,7 @@ fn gitflow_flow_creates_feature_release_hotfix_from_expected_bases() {
         feature
             .worktree
             .path
-            .ends_with("worktrees/product/feature~login")
+            .ends_with("worktrees/product/feature/login")
     );
     assert_eq!(
         git(&repo, &["rev-parse", "feature/login"]),
@@ -424,7 +424,7 @@ fn worktree_add_new_branch_starts_from_default_branch() {
 }
 
 #[test]
-fn nested_branch_names_use_a_flat_non_colliding_directory() {
+fn nested_branch_names_use_directory_hierarchy() {
     let temp = TempDir::new().expect("临时目录");
     let repo = make_repo(temp.path(), "product", "main");
     git(&repo, &["branch", "foo/bar"]);
@@ -441,9 +441,12 @@ fn nested_branch_names_use_a_flat_non_colliding_directory() {
         .worktree_add("product", "foo-bar", &WorktreeAddOptions::default())
         .expect("创建 foo-bar 工作树");
 
-    assert_eq!(
-        first.path.file_name().and_then(|name| name.to_str()),
-        Some("foo~bar")
+    assert!(first.path.ends_with("worktrees/product/foo/bar"));
+    assert!(
+        first
+            .path
+            .parent()
+            .is_some_and(|parent| { parent.ends_with("worktrees/product/foo") })
     );
     assert_eq!(
         second.path.file_name().and_then(|name| name.to_str()),
@@ -451,6 +454,143 @@ fn nested_branch_names_use_a_flat_non_colliding_directory() {
     );
     assert_ne!(first.path, second.path);
     assert!(first.path.exists() && second.path.exists());
+}
+
+#[test]
+fn worktree_add_rejects_path_overlap_with_existing_worktree() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let existing = control
+        .worktree_add("product", "feature", &WorktreeAddOptions::default())
+        .expect("创建 feature 工作树");
+    assert!(existing.path.ends_with("worktrees/product/feature"));
+
+    let error = control
+        .worktree_add(
+            "product",
+            "feature/login",
+            &WorktreeAddOptions {
+                new_branch: true,
+                from: None,
+            },
+        )
+        .expect_err("不能把工作树创建在另一个工作树内部");
+    assert!(matches!(error, GiftError::WorktreePathOverlaps(_, _)));
+    assert!(
+        !control
+            .root()
+            .join("worktrees/product/feature/login")
+            .exists()
+    );
+}
+
+#[test]
+fn rehome_moves_legacy_tilde_worktree_to_branch_path() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feat/login"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let old = control.root().join("worktrees/product/feat~login");
+    fs::create_dir_all(old.parent().expect("父目录")).expect("创建工作树父目录");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            old.to_str().expect("UTF-8 路径"),
+            "feat/login",
+        ],
+    );
+
+    let dry = control.rehome_worktrees("product", true).expect("dry-run");
+    assert_eq!(dry.len(), 1);
+    assert_eq!(
+        dry[0].destination,
+        control.root().join("worktrees/product/feat/login")
+    );
+    assert!(!dry[0].moved);
+    assert!(old.exists());
+
+    let moved = control.rehome_worktrees("product", false).expect("rehome");
+    let new = control.root().join("worktrees/product/feat/login");
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].moved);
+    assert!(!old.exists());
+    assert!(new.exists());
+    let rows = control.list_worktrees("product").expect("列出工作树");
+    let row = rows
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feat/login"))
+        .expect("工作树");
+    assert_eq!(row.path, new);
+    assert!(row.managed);
+    assert_eq!(git(&new, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn rehome_moves_submodule_worktree() {
+    let temp = TempDir::new().expect("临时目录");
+    let sub = make_repo(temp.path(), "sub", "main");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.to_str().expect("UTF-8 路径"),
+            "vendor/sub",
+        ],
+    );
+    git(&repo, &["add", ".gitmodules", "vendor/sub"]);
+    git(&repo, &["commit", "-qm", "chore: 添加子模块"]);
+    git(&repo, &["branch", "feat/sub"]);
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    let old = control.root().join("worktrees/product/feat~sub");
+    fs::create_dir_all(old.parent().expect("父目录")).expect("创建工作树父目录");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            old.to_str().expect("UTF-8 路径"),
+            "feat/sub",
+        ],
+    );
+    git(
+        &old,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+
+    let moved = control.rehome_worktrees("product", false).expect("rehome");
+    let new = control.root().join("worktrees/product/feat/sub");
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].moved);
+    assert!(!old.exists());
+    assert!(new.join("vendor/sub/README.md").is_file());
+    assert_eq!(git(&new, &["status", "--porcelain"]), "");
+    let status = git(&new, &["submodule", "status", "--recursive"]);
+    assert!(status.contains("vendor/sub"));
 }
 
 #[test]
@@ -801,7 +941,7 @@ fn migrate_moves_linked_worktree_nested_inside_main_repo() {
     let result = control
         .migrate_project("product", false, false)
         .expect("应能把主仓库内部的工作树移出");
-    let target = control.root().join("worktrees/product/feat~nested");
+    let target = control.root().join("worktrees/product/feat/nested");
     assert_eq!(result.worktree_moves.len(), 1);
     assert_eq!(result.worktree_moves[0].destination, target);
     assert!(!nested.exists());

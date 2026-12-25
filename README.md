@@ -97,7 +97,7 @@ path = "misc"
 
 `directories` 是用户自由管理的目录：只登记控制目录内、与项目和工作树不重叠的现有目录。gift 不创建、不移动、不修改、不删除其中的内容；`gift dir remove` 也只移除登记。控制目录根下未登记的内容同样不会被 gift 触碰，类似 Git 眼中的未跟踪文件；登记只用于显式声明和 `doctor` 检查。
 
-`project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。链接工作树会一并移动到项目的 `worktree_root`（分支里的 `/` 编码为 `~`），随后修复主仓库移动后的 Git 元数据。含子模块的链接工作树会手动移动目录，并同步顶层 `.git`/`gitdir`、各子模块的 `.git` 文件和 `core.worktree`，因为 Git 自带的 `worktree move` 会拒绝含子模块的工作树。迁移要求仓库位于同一文件系统、不是子模块检出、项目路径本身不是 linked worktree；锁定或 prunable 的链接工作树、进行中的合并/变基会被拒绝；主工作树或链接工作树有未提交改动时需要显式 `--force`。任何一步失败都会尝试把主仓库和工作树移回原位。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
+`project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。链接工作树会一并移动到项目的 `worktree_root`（分支里的 `/` 保留为目录层级），随后修复主仓库移动后的 Git 元数据。含子模块的链接工作树会手动移动目录，并同步顶层 `.git`/`gitdir`、各子模块的 `.git` 文件和 `core.worktree`，因为 Git 自带的 `worktree move` 会拒绝含子模块的工作树。迁移要求仓库位于同一文件系统、不是子模块检出、项目路径本身不是 linked worktree；锁定或 prunable 的链接工作树、进行中的合并/变基会被拒绝；主工作树或链接工作树有未提交改动时需要显式 `--force`。任何一步失败都会尝试把主仓库和工作树移回原位。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
 
 两种项目在 `project remove` 时都**只移除登记**，不删除仓库。默认情况下，项目还有工具管理工作树时拒绝移除登记；仓库不可读时也会报错。`--force` 可以越过这些检查，但仍只移除登记，不删除仓库或工作树。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
 
@@ -125,7 +125,7 @@ gift flow hotfix demo 1.2.1        # main/master -> hotfix/1.2.1
 - `feature` 和 `release` 从 `develop` 开始，`hotfix` 从生产分支开始；
 - 短名称会自动加 `<类型>/` 前缀，也可以直接传完整的 `feature/login`、`release/1.2.0`、`hotfix/1.2.1`；
 - 基分支可以只在远端存在，gift 会解析为 `origin/<分支>`；
-- 工作树仍放在 `worktrees/<项目>/`，例如 `feature/login` → `worktrees/demo/feature~login`；
+- 工作树仍放在 `worktrees/<项目>/`，分支里的 `/` 保留为目录层级，例如 `feature/login` → `worktrees/demo/feature/login`；
 - gift **只创建分支和工作树**，不合并、不 tag、不删除分支。Feature 合回 develop、Release/Hotfix 合回 main 并回灌 develop，仍用显式 Git 命令完成，完整示例见 [Gitflow 工作流](docs/gitflow.md)；
 - 需要退出 Gitflow 时：`gift project workflow demo trunk`；`workflow = "trunk"` 会持久化保存。
 
@@ -163,6 +163,7 @@ gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
 gift [--root <控制目录>] worktree path <项目> <分支> [--json]
+gift [--root <控制目录>] worktree rehome <项目> [--dry-run] [--json]
 gift [--root <控制目录>] worktree prune <项目> [--dry-run] [--json]
 gift [--root <控制目录>] status [项目] [--json]
 gift [--root <控制目录>] doctor [--json]
@@ -208,6 +209,7 @@ gift cd demo feat/login
 - `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；起点可以是本地/远端分支、Tag 或提交，远端分支会解析为 `<remote>/<分支>`；
 - `worktree remove` 只删除项目 `worktree_root` 下的工作树；主检出、bare、外部工作树不会被视为工具管理；脏工作树、合并/变基/拣选/回退中的工作树拒绝删除，`--force` 只能显式越过未提交改动检查；
 - `worktree remove --dry-run` 只做检查；`worktree prune --dry-run` 只报告将清理的元数据；
+- `worktree rehome` 只把工具管理的工作树移动到与分支名一致的路径，不删除分支，不处理外部工作树；冲突时拒绝，失败时尝试移回；
 - 当前目录位于要删除的工作树内时拒绝删除；
 - Git hooks 会由 Git 自己触发；登记一个仓库即视为信任它；
 - 项目锁使用 `fcntl` 记录锁加进程内登记，避免 `git` 子进程在 fork/exec 之间共享锁描述符导致误拒。
@@ -219,7 +221,8 @@ gift cd demo feat/login
 - 远端默认取 `origin`，否则取唯一远端；没有远端也能登记；
 - 支持普通 clone、bare 仓库和 linked worktree；项目路径若是子目录，会归一到仓库顶层；
 - 仓库已有的手工工作树会显示为「外部」，工具不会删除它们；只有 `worktrees/<项目>/` 下的工作树标记为「工具管理」；
-- 工作树目录名把分支里的 `/` 编码为 `~`（例如 `feat/login` → `worktrees/<项目>/feat~login`），避免嵌套路径，也便于在文件系统里直接看到分支；
+- 工作树目录名直接使用分支名并保留 `/` 目录层级（例如 `feat/login` → `worktrees/<项目>/feat/login`）；分支名与现有工作树路径不能互为前缀，冲突会被拒绝；
+- 旧版本的 `~` 路径可用 `gift worktree rehome <项目>` 迁移；工作树含子模块时会同步修复子模块元数据；
 - 控制目录不能位于项目仓库内，项目也不能是控制目录本身；
 - 未登记的根目录内容不会被 gift 扫描、移动或删除；用户目录登记是可选的显式声明；
 - 首版按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
@@ -274,7 +277,7 @@ gift 可以把自身仓库当普通项目来管理：
 gift self bootstrap ~/gift-hub --repo "$PWD"
 cd ~/gift-hub
 gift worktree add gift feat/example --new
-cd worktrees/gift/feat~example
+cd worktrees/gift/feat/example
 cargo test --workspace
 gift self install
 ```
@@ -289,7 +292,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、默认 Gitflow 与自动创建 develop、feature/release/hotfix 基点、远端 develop、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
+测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、默认 Gitflow 与自动创建 develop、feature/release/hotfix 基点、远端 develop、含链接工作树和嵌套子模块的迁移与元数据修复、工作树路径层级与 rehome、用户目录登记与重叠保护、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
 
 ## 尚未提供
 

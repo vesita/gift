@@ -70,6 +70,9 @@ pub enum GiftError {
     #[error("工作树目标路径已存在：{0}")]
     WorktreePathExists(PathBuf),
 
+    #[error("工作树目标 {0} 与现有工作树 {1} 重叠；分支名不能与现有工作树目录互为前缀")]
+    WorktreePathOverlaps(PathBuf, PathBuf),
+
     #[error("工作树 {0} 不是由本工具管理的（不在项目的工作树根下）")]
     WorktreeNotManaged(PathBuf),
 

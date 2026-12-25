@@ -349,6 +349,17 @@ enum WorktreeCmd {
         #[arg(long)]
         json: bool,
     },
+
+    /// 把工具管理工作树的路径调整为与分支名一致（旧 `~` 路径迁移到目录层级）
+    Rehome {
+        project: String,
+        /// 只显示将调整的路径，不移动工作树
+        #[arg(long)]
+        dry_run: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -704,6 +715,36 @@ fn run(cli: Cli) -> GiftResult<()> {
                                 println!("[dry-run] {line}");
                             } else {
                                 println!("{line}");
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+                WorktreeCmd::Rehome {
+                    project,
+                    dry_run,
+                    json,
+                } => {
+                    let moves = controller.rehome_worktrees(&project, dry_run)?;
+                    if json {
+                        print_json(&moves)
+                    } else if moves.is_empty() {
+                        println!("（工作树路径已是新格式）");
+                        Ok(())
+                    } else {
+                        for row in moves {
+                            let branch = row.branch.as_deref().unwrap_or("(detached)");
+                            if dry_run {
+                                println!(
+                                    "[dry-run] 将调整工作树路径: {branch} -> {} -> {}",
+                                    row.source.display(),
+                                    row.destination.display()
+                                );
+                            } else {
+                                println!(
+                                    "已调整工作树路径: {branch} -> {}",
+                                    row.destination.display()
+                                );
                             }
                         }
                         Ok(())

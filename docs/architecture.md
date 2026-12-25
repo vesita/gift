@@ -43,7 +43,7 @@ workhub/
 - `projects/` 是 managed 项目的主检出。
 - `worktrees/` 是工具创建的工作树；`worktrees/<项目>/` 是该项目的 `worktree_root`。
 - 其他根目录内容由用户自由管理；gift 不扫描、不移动、不删除。`gift dir` 可以把其中的现有目录登记到清单，便于声明和 `doctor` 检查。
-- 分支里的 `/` 编码为 `~`，避免嵌套目录和 `foo`/`foo/bar` 冲突；Git 分支名不允许 `~`，因此编码是单射。
+- 工作树路径直接使用分支名并保留 `/` 目录层级（`feat/login` → `worktrees/<项目>/feat/login`）；分支名与现有工作树路径不能互为前缀，冲突会被拒绝；旧 `~` 路径用 `worktree rehome` 迁移。
 
 清单字段：
 
@@ -135,6 +135,8 @@ path = "misc"
 
 删除只移除工作树，不删除分支。`worktree prune` 只处理工具管理范围内的 prunable 元数据；发现外部 prunable 时要求用户直接用 `git worktree prune`。
 
+`worktree rehome` 只处理工具管理工作树，把它们移动到 `worktree_root/<分支名>`；拒绝锁定、prunable、进行中的工作树和路径冲突，支持含子模块的工作树，失败时移回原位。它不修改主仓库、不删除分支，也不处理外部工作树。
+
 ## Gitflow 工作流
 
 - `workflow` 缺省为 `gitflow`；生产分支是项目的 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`）；显式 `trunk` 才退出；
@@ -159,7 +161,7 @@ path = "misc"
 `project migrate` 只移动同一文件系统内的仓库，步骤：
 
 1. 预检子模块、项目路径本身是否为 linked worktree、主仓库和链接工作树的操作状态；锁定或 prunable 的链接工作树拒绝迁移；
-2. 为每个链接工作树规划目标 `worktree_root/<分支编码>`；已在 `worktree_root` 下的工作树原地保留；
+2. 为每个链接工作树规划目标 `worktree_root/<分支名路径>`；已在 `worktree_root` 下的工作树原地保留；
 3. 按嵌套深度从深到浅移动工作树，先把主仓库内部或外层工作树中的工作树移出；普通工作树用 `git worktree move`，含子模块的工作树手动移动目录并同步顶层 `.git`/`gitdir`、子模块 `.git` 文件和 `core.worktree`；
 4. 移动主仓库到 `projects/<项目>`；
 5. 从新主仓库执行 `git worktree repair`，再修复子模块元数据，逐个验证工作树 Git 元数据可读；含子模块时运行 `git submodule status --recursive`；

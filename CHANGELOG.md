@@ -4,6 +4,8 @@
 
 ### 新增
 
+- 工作树路径改为直接使用分支名并保留 `/` 目录层级（`feat/login` → `worktrees/<项目>/feat/login`），不再使用 `~` 转译；新增 `gift worktree rehome` 把旧 `~` 路径迁移到新路径，支持 `--dry-run`、含子模块的工作树和失败回滚。
+- 工作树路径增加前缀重叠保护：分支名与现有工作树目录不能互为前缀，冲突时拒绝创建。
 - Gitflow 成为默认工作流：清单支持 `workflow` 和 `develop_branch`；`workflow` 缺省 `gitflow`，显式 `trunk` 才退出；`project add/clone --workflow trunk` 和 `gift project workflow` 可切换。
 - 缺少 `develop` 时自动创建：优先跟踪远端 `develop`，否则从生产分支创建；`project add/clone`、`project workflow` 和 `flow` 都会补齐。
 - 新增 `gift flow feature|release|hotfix`：feature/release 从 `develop` 开始，hotfix 从生产分支开始，只创建分支和工作树；JSON 输出 `FlowResult`，包含 kind、branch、base 和 worktree。
