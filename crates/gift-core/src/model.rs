@@ -33,9 +33,9 @@ impl Ownership {
 #[serde(rename_all = "lowercase")]
 pub enum Workflow {
     /// 不要求特定分支模型；新分支默认从项目默认分支开始。
-    #[default]
     Trunk,
     /// Gitflow：feature/release 从 develop 开始，hotfix 从生产分支开始。
+    #[default]
     Gitflow,
 }
 

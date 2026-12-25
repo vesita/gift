@@ -121,7 +121,7 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
-        /// 工作流：trunk（默认）或 gitflow
+        /// 工作流：gitflow（默认）或 trunk
         #[arg(long, value_enum)]
         workflow: Option<WorkflowArg>,
         /// Gitflow 集成分支；默认 develop
@@ -161,7 +161,7 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
-        /// 工作流：trunk（默认）或 gitflow
+        /// 工作流：gitflow（默认）或 trunk
         #[arg(long, value_enum)]
         workflow: Option<WorkflowArg>,
         /// Gitflow 集成分支；默认 develop

@@ -4,7 +4,8 @@
 
 ### 新增
 
-- 项目可选 Gitflow 工作流：清单支持 `workflow = "gitflow"` 和 `develop_branch`，`project add/clone --workflow gitflow --develop-branch <分支>`、`gift project workflow` 可启用或关闭；默认仍为 `trunk`。
+- Gitflow 成为默认工作流：清单支持 `workflow` 和 `develop_branch`；`workflow` 缺省 `gitflow`，显式 `trunk` 才退出；`project add/clone --workflow trunk` 和 `gift project workflow` 可切换。
+- 缺少 `develop` 时自动创建：优先跟踪远端 `develop`，否则从生产分支创建；`project add/clone`、`project workflow` 和 `flow` 都会补齐。
 - 新增 `gift flow feature|release|hotfix`：feature/release 从 `develop` 开始，hotfix 从生产分支开始，只创建分支和工作树；JSON 输出 `FlowResult`，包含 kind、branch、base 和 worktree。
 - `worktree add --from` 支持解析本地分支、远端分支（自动转成 `<remote>/<branch>`）以及 Tag/提交，修复只有远端 `develop` 时无法作为起点的问题。
 - 新增 `docs/gitflow.md` 和 `CONTRIBUTING.md`；gift 仓库自身采用 `main`/`develop`/`feature/*`/`release/*`/`hotfix/*` Gitflow 分支模型。

@@ -63,7 +63,7 @@
 - `ownership`：`adopted` 或 `managed`；
 - `remote` 可以为 `null`；
 - `path`、`worktree_root` 是绝对路径（`worktree_root` 由控制目录和清单中的相对路径拼成）。
-- `workflow` 为 `trunk` 时省略；启用 Gitflow 时为 `gitflow`；
+- `workflow` 为 `trunk` 时省略；默认 Gitflow 时为 `gitflow`；
 - `develop_branch` 只在 Gitflow 项目出现，缺省 `develop`。
 
 ### DirectorySummary
