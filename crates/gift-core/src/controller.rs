@@ -1121,6 +1121,13 @@ impl Controller {
             .cloned()
             .ok_or_else(|| GiftError::ProjectNotFound(id.to_string()))?;
         let project = project_from_entry(&self.root, id, &entry)?;
+        let references = project_references(&manifest, id);
+        if !references.is_empty() {
+            return Err(GiftError::ProjectReferenced {
+                project: id.to_string(),
+                references: references.join("、"),
+            });
+        }
         let managed = match self.worktree_topology(&project) {
             Ok(rows) => rows
                 .into_iter()
@@ -2816,6 +2823,21 @@ fn combine_task_error(error: GiftError, rollback_errors: Vec<String>) -> GiftErr
             rollback_errors.join("；")
         ))
     }
+}
+
+fn project_references(manifest: &Manifest, id: &str) -> Vec<String> {
+    let mut references = Vec::new();
+    for (group_id, group) in &manifest.groups {
+        if group.projects.iter().any(|project| project == id) {
+            references.push(format!("项目组 {group_id}"));
+        }
+    }
+    for (task_id, task) in &manifest.tasks {
+        if task.worktrees.iter().any(|row| row.project == id) {
+            references.push(format!("任务 {task_id}"));
+        }
+    }
+    references
 }
 
 fn ensure_unique_directory(manifest: &Manifest, id: &str) -> GiftResult<()> {

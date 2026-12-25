@@ -1994,3 +1994,31 @@ fn task_create_uses_prefixes_and_rolls_back_on_partial_failure() {
         Err(GiftError::TaskNotFound(_))
     ));
 }
+
+#[test]
+fn project_remove_refuses_group_or_task_references() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "one", "main");
+    let mut control = init_control(&temp);
+    control
+        .add_project(&repo, ProjectOptions::default())
+        .expect("登记项目");
+    control
+        .add_group("product", None, vec!["one".to_string()])
+        .expect("登记项目组");
+    control
+        .create_task("login", None, vec!["one".to_string()], FlowKind::Feature)
+        .expect("创建任务");
+    let error = control
+        .remove_project_force("one", true)
+        .expect_err("被引用时不能移除项目");
+    assert!(matches!(error, GiftError::ProjectReferenced { .. }));
+    assert!(control.project("one").is_ok());
+
+    control.remove_task("login").expect("移除任务登记");
+    control.remove_group("product").expect("移除项目组登记");
+    control
+        .remove_project_force("one", true)
+        .expect("引用解除后可以移除登记");
+    assert!(repo.is_dir());
+}

@@ -90,6 +90,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `worktree rehome` 只调整工具管理工作树的路径；先 `--dry-run`，锁定/prunable/进行中/路径冲突会被拒绝，含子模块的工作树会同步修复元数据；
 - `worktree rehome` 只处理 `managed` 工作树，忽略外部工作树；`flow inspect` 只读，不会自动切换集成分支或前缀；
 - `task discover` 只读且只报告跨项目候选；`task adopt/attach` 只关联已有 managed 工作树；`task create` 失败时回滚本次创建的本地工作树和分支；`task archive/remove` 不删除工作树、分支或项目；
+- 被项目组或任务引用的项目不能移除登记；先移除相关引用；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
 
 ## 错误处理

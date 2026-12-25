@@ -83,6 +83,8 @@ worktrees = [
 
 `groups` 只保存项目关联，不改变项目路径；项目组名不能与项目、用户目录或任务重名。`tasks` 保存项目、分支和说明，`archived` 只影响展示；工作树是否存在、是否 managed、脏状态和进行中操作每次从 Git 读取。`task discover` 只扫描 managed 工作树并返回至少两个项目共享同名分支的候选，不写清单。`task create` 按各项目 Gitflow 前缀创建分支和工作树，任一项目失败时回滚本次创建的工作树和本地分支；`task archive/remove` 只修改登记，不删除工作树或分支。
 
+`project remove` 会拒绝仍被项目组或任务引用的项目；先解除引用，避免清单出现悬空项目名。
+
 ## 清单是意图，Git 是事实
 
 `Controller` 不保存清单缓存。每次读取项目或工作树时从 `.gift/projects.toml` 重新加载；分支、工作树、脏状态、ahead/behind 和进行中的操作都从 Git 读取。这样不会出现“清单说没有工作树，但 Git 里已经有”的第二份状态。
