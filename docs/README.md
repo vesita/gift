@@ -6,6 +6,7 @@
 - [AI 集成指南](ai-integration.md)：非交互调用、推荐循环、错误处理和自动化注意事项。
 - [JSON API 参考](json-api.md)：`--json` 输出契约和字段说明。
 - [贡献指南](../CONTRIBUTING.md)：gift 仓库自身的 Gitflow 开发、提交和发布流程。
+- [项目规则](../AGENTS.md)：开发、修改和验证 gift 时必须遵守的边界与约定。
 - [变更记录](../CHANGELOG.md)。
 
 ## 文档约定

@@ -1,6 +1,6 @@
 # gift
 
-任意 Git 仓库的多项目工作树控制器。工具占据一个控制目录，内部状态全部收在 `.gift/`，项目由工具登记，工作树由工具创建与删除；首版只做项目登记、仓库迁移和工作树生命周期，**不自动合并、不自动清理、不自动 fetch/push**。
+本地优先的多仓库 Git 工作树管理器。工具占据一个控制目录，内部状态全部收在 `.gift/`，项目由工具登记，工作树由工具创建与删除；当前聚焦项目登记、仓库迁移、工作树生命周期、Gitflow、项目组和跨仓库任务，**不自动合并、不自动清理、不自动 fetch/push**。
 
 `gift` 不依赖任何特定项目，也不要求仓库里有任何特定文件或脚本；默认采用 Gitflow（`main`/`develop`/`feature`/`release`/`hotfix`），需要时可以用 `trunk` 退出。任何 Git 仓库都可以登记进来。
 
@@ -11,6 +11,7 @@
 - [AI 集成指南](docs/ai-integration.md)：非交互调用、推荐循环、错误处理和自动化注意事项。
 - [JSON API 参考](docs/json-api.md)：`--json` 输出契约和字段说明。
 - [贡献指南](CONTRIBUTING.md)：gift 仓库自身使用的 Gitflow 分支模型、提交和发布流程。
+- [项目规则](AGENTS.md)：开发、修改和验证 gift 时必须遵守的边界与约定。
 - [变更记录](CHANGELOG.md)。
 
 ## 快速开始
@@ -46,7 +47,7 @@ gift-tui --root ~/workhub
 
 也可以 `cargo install --path crates/gift-cli` 安装 `gift`，`cargo install --path crates/gift-tui` 安装 `gift-tui`。全局选项 `--root <DIR>` 可以指定控制目录；省略时从当前目录向上查找 `.gift/projects.toml`。
 
-当前是原型阶段，`.gift/` 布局和清单格式可能继续调整，不做旧布局兼容。
+当前仍在快速迭代阶段，`.gift/` 布局和清单格式可能继续调整，不提供旧布局兼容。
 
 ## 安装与卸载脚本
 
@@ -267,7 +268,7 @@ gift task archive payment
 
 ## 保守规则
 
-首版刻意只做确定性操作：
+默认只做确定性操作：
 
 - 不自动 `fetch`、`push`、创建 Tag、合并或变基；
 - Gitflow 的 `flow` 只创建分支和工作树：不合并 feature/release/hotfix，不创建 Tag，不删除分支；缺少 `develop` 时从生产分支或远端自动创建，`feature`/`release` 从 `develop` 开始，`hotfix` 从生产分支开始；
@@ -298,9 +299,9 @@ gift task archive payment
 - 旧版本的 `~` 路径可用 `gift worktree rehome <项目>` 迁移；工作树含子模块时会同步修复子模块元数据；
 - 控制目录不能位于项目仓库内，项目也不能是控制目录本身；
 - 未登记的根目录内容不会被 gift 扫描、移动或删除；用户目录登记是可选的显式声明；
-- 首版按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
+- 当前按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
 - Git 子进程会清理 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE` 等仓库定位变量，避免被调用方环境重定向；
-- 首版面向 Unix（Linux/macOS），因为锁和路径处理依赖 POSIX；Windows 当前无法直接编译，需要先移植锁实现。
+- 当前面向 Unix（Linux/macOS），因为锁和路径处理依赖 POSIX；Windows 当前无法直接编译，需要先移植锁实现。
 
 ## 设计摘要
 
@@ -374,7 +375,7 @@ cargo test --workspace
 - 子模块初始化、提交模板、fetch/push；
 - 复制被忽略文件、初始化脚本、hooks；
 - 跨文件系统迁移（会直接报错，需改用 `project clone`）；
-- 按路径删除 detached 工作树（首版按分支定位工具管理的工作树）；
+- 按路径删除 detached 工作树（当前按分支定位工具管理的工作树）；
 - TUI 内的项目登记/移除（使用 CLI）；
-- 删除项目仓库（首版只有移除登记）；
+- 删除项目仓库（当前只有移除登记）；
 - Windows 支持。
