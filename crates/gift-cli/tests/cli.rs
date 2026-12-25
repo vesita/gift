@@ -697,7 +697,7 @@ fn gitflow_workflow_and_flow_commands_support_json() {
     assert_eq!(feature["kind"], "feature");
     assert_eq!(feature["branch"], "feature/login");
     assert_eq!(feature["base"], "develop");
-    assert!(control.join("worktrees/demo/feature~login").is_dir());
+    assert!(control.join("worktrees/demo/feature/login").is_dir());
 
     let release = json_stdout(&[
         "--root",
@@ -722,6 +722,71 @@ fn gitflow_workflow_and_flow_commands_support_json() {
     ]);
     assert_eq!(hotfix["branch"], "hotfix/1.2.1");
     assert_eq!(hotfix["base"], "main");
+}
+
+#[test]
+fn worktree_rehome_supports_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feat/login"]);
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+    let old = control.join("worktrees/demo/feat~login");
+    fs::create_dir_all(old.parent().expect("父目录")).expect("创建工作树父目录");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            old.to_str().expect("UTF-8 路径"),
+            "feat/login",
+        ],
+    );
+
+    let dry = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "rehome",
+        "demo",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry[0]["moved"], false);
+    assert!(old.exists());
+
+    let moved = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "worktree",
+        "rehome",
+        "demo",
+        "--json",
+    ]);
+    let new = control.join("worktrees/demo/feat/login");
+    assert_eq!(moved[0]["moved"], true);
+    assert_eq!(
+        moved[0]["destination"],
+        new.canonicalize()
+            .expect("新工作树")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+    assert!(new.join("README.md").is_file());
+    assert!(!old.exists());
 }
 
 #[test]

@@ -82,7 +82,8 @@ gift flow hotfix demo 1.2.1
 - 名称可以只写短名，也可以写完整分支名（例如 `feature/login`、`release/1.2.0`、`hotfix/1.2.1`）；
 - feature/release 的 `develop` 缺失时自动创建；hotfix 的生产分支必须存在；远端分支会解析为 `origin/<分支>`；
 - 目标分支必须不存在；分支已存在时拒绝，不会覆盖；
-- 工作树位置遵循普通规则：`feature/login` → `worktrees/demo/feature~login`；
+- 工作树位置遵循普通规则：`feature/login` → `worktrees/demo/feature/login`；
+- 旧版本的 `~` 路径可用 `gift worktree rehome <项目>` 迁移到目录层级；
 - `gift flow` 只做创建，不 fetch、不 push、不合并、不打 Tag、不删除分支。
 
 `flow` 的 JSON 输出是 `FlowResult`：
@@ -94,7 +95,7 @@ gift flow hotfix demo 1.2.1
   "branch": "feature/login",
   "base": "develop",
   "worktree": {
-    "path": "/home/me/workhub/worktrees/demo/feature~login",
+    "path": "/home/me/workhub/worktrees/demo/feature/login",
     "branch": "feature/login"
   }
 }

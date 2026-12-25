@@ -37,6 +37,7 @@
 | `gift worktree add ... --json` | `WorktreeInfo` |
 | `gift worktree remove ... --json` | `WorktreeInfo`（dry-run 也返回目标工作树） |
 | `gift worktree path ... --json` | `WorktreePath` |
+| `gift worktree rehome <id> --json` | `WorktreeMove[]` |
 | `gift worktree prune ... --json` | `PruneResult` |
 | `gift status [id] --json` | `ProjectStatus[]` |
 | `gift doctor --json` | `DoctorReport` |
@@ -78,7 +79,7 @@
 
 ```json
 {
-  "path": "/home/me/workhub/worktrees/demo/feat~login",
+  "path": "/home/me/workhub/worktrees/demo/feat/login",
   "branch": "feat/login",
   "head": "4bc72dc...",
   "detached": false,
@@ -139,7 +140,7 @@
   "branch": "feature/login",
   "base": "develop",
   "worktree": {
-    "path": "/home/me/workhub/worktrees/demo/feature~login",
+    "path": "/home/me/workhub/worktrees/demo/feature/login",
     "branch": "feature/login",
     "primary": false,
     "managed": true
@@ -221,6 +222,8 @@
 }
 ```
 
+`gift worktree rehome --json` 直接返回 `WorktreeMove[]`；dry-run 时 `moved` 为 `false`。
+
 ### RemovedProject
 
 ```json
@@ -240,7 +243,7 @@
 ### WorktreePath
 
 ```json
-{"path": "/home/me/workhub/worktrees/demo/feat~login"}
+{"path": "/home/me/workhub/worktrees/demo/feat/login"}
 ```
 
 ### PruneResult

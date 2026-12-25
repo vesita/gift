@@ -1119,9 +1119,19 @@ impl Controller {
             });
         }
 
-        let destination = project.worktree_root.join(worktree_dir_name(branch));
+        let destination = project.worktree_root.join(branch);
         if destination.exists() {
             return Err(GiftError::WorktreePathExists(destination));
+        }
+        if let Some(row) = worktrees
+            .iter()
+            .filter(|row| !row.primary)
+            .find(|row| paths_overlap(&destination, &row.path))
+        {
+            return Err(GiftError::WorktreePathOverlaps(
+                destination,
+                row.path.clone(),
+            ));
         }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| GiftError::io(parent, e))?;
@@ -1157,6 +1167,41 @@ impl Controller {
             });
         drop(_lock);
         result
+    }
+
+    /// 把工具管理的工作树移动到与分支名一致的路径。
+    ///
+    /// 旧版本用 `~` 编码分支里的 `/`；新路径保留目录层级，例如
+    /// `feat/login` -> `worktrees/<项目>/feat/login`。只移动工作树，不改主仓库。
+    pub fn rehome_worktrees(&self, id: &str, dry_run: bool) -> GiftResult<Vec<WorktreeMove>> {
+        let _lock = self.lock_project(id)?;
+        let project = self.project(id)?;
+        let worktrees = self.worktree_topology(&project)?;
+        let mut moves = plan_worktree_rehome(&project, &worktrees)?;
+        if dry_run || moves.is_empty() {
+            return Ok(moves);
+        }
+        for row in &moves {
+            if let Some(parent) = row.destination.parent() {
+                fs::create_dir_all(parent).map_err(|e| GiftError::io(parent, e))?;
+            }
+        }
+        for index in 0..moves.len() {
+            if let Err(error) = move_worktree(
+                &project.path,
+                &moves[index].source,
+                &moves[index].destination,
+            ) {
+                let rollback_errors = rollback_rehome(&project.path, &mut moves);
+                return Err(combine_rehome_error(error, rollback_errors));
+            }
+            moves[index].moved = true;
+        }
+        if let Err(error) = validate_rehome(&moves) {
+            let rollback_errors = rollback_rehome(&project.path, &mut moves);
+            return Err(combine_rehome_error(error, rollback_errors));
+        }
+        Ok(moves)
     }
 
     /// 检查工作树是否可删除，但不执行删除；供 `--dry-run` 使用。
@@ -1331,6 +1376,122 @@ fn ensure_primary_checkout(repo: &Path) -> GiftResult<()> {
     Ok(())
 }
 
+fn plan_worktree_rehome(
+    project: &Project,
+    worktrees: &[WorktreeInfo],
+) -> GiftResult<Vec<WorktreeMove>> {
+    let all_paths: Vec<PathBuf> = worktrees.iter().map(|row| row.path.clone()).collect();
+    let mut moves: Vec<WorktreeMove> = Vec::new();
+    for row in worktrees.iter().filter(|row| !row.primary) {
+        if row.bare {
+            return Err(GiftError::Other(format!(
+                "bare 工作树 {} 不能调整路径",
+                row.path.display()
+            )));
+        }
+        if row.prunable || !row.path.exists() {
+            return Err(GiftError::Other(format!(
+                "工作树 {} 的元数据已失效（prunable）；先运行 `git worktree prune` 或 `git worktree repair`",
+                row.path.display()
+            )));
+        }
+        if row.locked {
+            return Err(GiftError::Other(format!(
+                "工作树 {} 已锁定；先运行 `git worktree unlock {}`",
+                row.path.display(),
+                row.path.display()
+            )));
+        }
+        if operation_state(&row.path).is_some() {
+            return Err(GiftError::WorktreeOperationInProgress(row.path.clone()));
+        }
+        let destination = project.worktree_root.join(worktree_target_name(row));
+        if path_eq(&row.path, &destination) {
+            continue;
+        }
+        if destination.exists() {
+            return Err(GiftError::WorktreePathExists(destination));
+        }
+        for other in &all_paths {
+            if !path_eq(other, &row.path) && paths_overlap(&destination, other) {
+                return Err(GiftError::WorktreePathOverlaps(destination, other.clone()));
+            }
+        }
+        for prior in &moves {
+            if paths_overlap(&destination, &prior.destination) {
+                return Err(GiftError::WorktreePathOverlaps(
+                    destination,
+                    prior.destination.clone(),
+                ));
+            }
+        }
+        moves.push(WorktreeMove {
+            branch: row.branch.clone(),
+            source: row.path.clone(),
+            destination,
+            moved: false,
+        });
+    }
+    moves.sort_by(|left, right| {
+        right
+            .source
+            .components()
+            .count()
+            .cmp(&left.source.components().count())
+    });
+    Ok(moves)
+}
+
+fn rollback_rehome(repo: &Path, moves: &mut [WorktreeMove]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for row in moves.iter_mut().rev() {
+        if !row.moved {
+            continue;
+        }
+        if let Some(parent) = row.source.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            errors.push(format!(
+                "创建工作树父目录 {} 失败：{error}",
+                parent.display()
+            ));
+            continue;
+        }
+        match move_worktree(repo, &row.destination, &row.source) {
+            Ok(()) => row.moved = false,
+            Err(error) => errors.push(format!("移回工作树 {} 失败：{error}", row.source.display())),
+        }
+    }
+    errors
+}
+
+fn validate_rehome(moves: &[WorktreeMove]) -> GiftResult<()> {
+    for row in moves {
+        let check = git::run_readonly(&row.destination, &["rev-parse", "--git-dir"]);
+        if !matches!(check, Ok(ref output) if output.status.success()) {
+            return Err(GiftError::Other(format!(
+                "调整后无法读取工作树 {} 的 Git 元数据",
+                row.destination.display()
+            )));
+        }
+        if row.destination.join(".gitmodules").is_file() {
+            git::run_ok_readonly(&row.destination, &["submodule", "status", "--recursive"])?;
+        }
+    }
+    Ok(())
+}
+
+fn combine_rehome_error(error: GiftError, rollback_errors: Vec<String>) -> GiftError {
+    if rollback_errors.is_empty() {
+        error
+    } else {
+        GiftError::Other(format!(
+            "{error}；回滚工作树时又出错：{}",
+            rollback_errors.join("；")
+        ))
+    }
+}
+
 fn plan_worktree_moves(
     project: &Project,
     worktrees: &[WorktreeInfo],
@@ -1417,7 +1578,7 @@ fn plan_worktree_moves(
 
 fn worktree_target_name(row: &WorktreeInfo) -> String {
     if let Some(branch) = &row.branch {
-        return worktree_dir_name(branch);
+        return branch.clone();
     }
     let suffix = row
         .head
@@ -1769,12 +1930,6 @@ fn is_relative_local_url(url: &str) -> bool {
 
 fn default_worktree_root(id: &str) -> PathBuf {
     PathBuf::from(WORKTREES_DIR).join(id)
-}
-
-/// 分支名里的 `/` 不能直接做目录层级：`foo` 与 `foo/bar` 会互相占位。
-/// Git 分支名不允许 `~`，所以把 `/` 换成 `~` 是单射，也不会和真实分支名碰撞。
-fn worktree_dir_name(branch: &str) -> String {
-    branch.replace('/', "~")
 }
 
 fn stored_path(root: &Path, repo_root: &Path) -> PathBuf {

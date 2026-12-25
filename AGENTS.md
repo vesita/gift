@@ -10,6 +10,7 @@
 - 迁移仓库必须保守：拒绝子模块检出、项目路径本身是 linked worktree、锁定/prunable 工作树、合并/变基中；脏主工作树或链接工作树需显式 `--force`；普通链接工作树用 `git worktree move` 移入 `worktree_root`，含子模块的工作树手动移动并同步子模块 `.git`/`core.worktree`，主仓库移动后用 `git worktree repair` 修复元数据；任何一步失败都尝试回滚。
 - 用户目录只登记不管理：`gift dir add` 只接受控制目录内、已存在且不与 `.gift/`、`projects/`、`worktrees/`、项目或工作树重叠的目录；`gift dir remove` 只移除登记，不删除目录或内容；不要把用户目录纳入项目/工作树扫描或清理。
 - Gitflow 是默认工作流：`workflow` 缺省 `gitflow`，显式 `trunk` 才退出；生产分支是 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`），缺少 `develop` 时自动从远端或生产分支创建；`flow feature/release` 从 `develop` 开始，`flow hotfix` 从生产分支开始；`flow` 只创建分支和工作树，不合并、不 tag、不删除分支；`worktree add --from` 要能解析本地分支、远端分支和可解析的 Tag/提交。
+- 工作树路径直接使用分支名并保留 `/` 目录层级（`feat/login` → `worktrees/<项目>/feat/login`）；不要再引入 `~` 转译；分支名与现有工作树路径不能互为前缀；旧路径用 `gift worktree rehome` 迁移，子模块工作树也要同步修复。
 - 项目锁使用 `fcntl` 记录锁加进程内登记；不要改回 `flock`，`git` 子进程在 fork/exec 之间会短暂共享锁描述符。
 - TUI 不使用 `--force`；删除前必须二次确认；长操作放后台线程，不阻塞事件循环。
 - TUI 颜色/图标按终端能力降级：`NO_COLOR`、`COLORTERM`/`TERM`、`GIFT_TUI_ICONS`；默认 ASCII，无颜色时用反显，不依赖 Nerd Font。
