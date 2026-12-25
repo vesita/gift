@@ -50,7 +50,11 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 登记现有仓库 | `gift --root <root> project add <path> --json` | `ProjectAddResult` |
 | clone 并登记 | `gift --root <root> project clone <url> --json` | `ProjectSummary` |
 | 迁移仓库 | `gift --root <root> project migrate <id> --json` | `MigrateResult` |
+| 设置工作流 | `gift --root <root> project workflow <id> <trunk\|gitflow> --json` | `ProjectSummary` |
 | 移除项目登记 | `gift --root <root> project remove <id> --json` | `RemovedProject` |
+| 创建 feature 工作树 | `gift --root <root> flow feature <id> <name> --json` | `FlowResult` |
+| 创建 release 工作树 | `gift --root <root> flow release <id> <version> --json` | `FlowResult` |
+| 创建 hotfix 工作树 | `gift --root <root> flow hotfix <id> <version> --json` | `FlowResult` |
 | 登记用户目录 | `gift --root <root> dir add <path> --json` | `DirectorySummary` |
 | 列出用户目录 | `gift --root <root> dir list --json` | `DirectorySummary[]` |
 | 移除用户目录登记 | `gift --root <root> dir remove <id> --json` | `RemovedDirectory` |
@@ -71,6 +75,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `project remove` 只移除登记，不删除仓库或工作树；
 - `project remove --force` 只应在用户明确要求“清掉这个登记”时使用；
 - `project migrate` 会移动链接工作树并修复 Git 元数据；含子模块的工作树会同步修复子模块 `.git` 和 `core.worktree`；迁移前先看 `--dry-run --json` 的 `worktree_moves`，脏工作树需要用户明确授权 `--force`，锁定/prunable/进行中的工作树会被拒绝；
+- `project workflow` 启用 Gitflow 时要求 `develop` 已存在；`flow feature/release` 从 `develop` 开始，`flow hotfix` 从生产分支开始；`flow` 只创建分支和工作树，不合并、不 tag、不删除分支；
 - `dir add` 只登记已存在且不与项目/工作树重叠的目录；`dir remove` 只移除登记，不删除目录或内容；gift 永远不会修改用户目录内容；
 - `worktree prune` 实际执行时只处理工具管理范围内的 prunable 元数据；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
@@ -93,6 +98,7 @@ gift 使用 `fcntl` 记录锁和进程内登记，固定 `root → project` 顺�
 - 工作树按分支定位；detached 工作树目前不能用 `worktree remove` 按路径删除；
 - 不提供 JSON 错误对象；调用方需要同时检查退出码和 stderr；
 - `self bootstrap` / `self install` 仍是人类可读输出，未提供 `--json`；
+- Gitflow 的 finish（合并、打 Tag、删除分支）需要显式 Git 命令，gift 不自动化；
 - 不自动 fetch/push、合并、删除分支或执行项目脚本。
 
 ## 集成检查清单

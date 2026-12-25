@@ -5,12 +5,12 @@ mod selfcmd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use gift_core::{
-    Controller, DirectoryOptions, DoctorReport, DoctorStatus, GiftError, GiftResult, MigrateResult,
-    Ownership, ProjectOptions, ProjectStatus, ProjectSummary, WorktreeAddOptions, WorktreeInfo,
-    find_root,
+    Controller, DirectoryOptions, DoctorReport, DoctorStatus, FlowKind, GiftError, GiftResult,
+    MigrateResult, Ownership, ProjectOptions, ProjectStatus, ProjectSummary, Workflow,
+    WorktreeAddOptions, WorktreeInfo, find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -60,6 +60,12 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         command: WorktreeCmd,
+    },
+
+    /// 按 Gitflow 规则创建 feature/release/hotfix 分支和工作树
+    Flow {
+        #[command(subcommand)]
+        command: FlowCmd,
     },
 
     /// 查看一个或全部项目的工作树状态
@@ -115,6 +121,12 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
+        /// 工作流：trunk（默认）或 gitflow
+        #[arg(long, value_enum)]
+        workflow: Option<WorkflowArg>,
+        /// Gitflow 集成分支；默认 develop
+        #[arg(long)]
+        develop_branch: Option<String>,
         /// 登记后立即把仓库迁移到 projects/<项目>；链接工作树会一并迁入
         #[arg(long = "move")]
         move_repo: bool,
@@ -149,6 +161,12 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
+        /// 工作流：trunk（默认）或 gitflow
+        #[arg(long, value_enum)]
+        workflow: Option<WorkflowArg>,
+        /// Gitflow 集成分支；默认 develop
+        #[arg(long)]
+        develop_branch: Option<String>,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -175,6 +193,68 @@ enum ProjectCmd {
         /// 仓库不可读或仍有工作树时也移除登记（不删除任何数据）
         #[arg(long)]
         force: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 设置项目工作流（trunk 或 gitflow）
+    Workflow {
+        id: String,
+        /// 目标工作流
+        #[arg(value_enum)]
+        workflow: WorkflowArg,
+        /// Gitflow 集成分支；默认 develop
+        #[arg(long)]
+        develop_branch: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WorkflowArg {
+    Trunk,
+    Gitflow,
+}
+
+impl From<WorkflowArg> for Workflow {
+    fn from(value: WorkflowArg) -> Self {
+        match value {
+            WorkflowArg::Trunk => Self::Trunk,
+            WorkflowArg::Gitflow => Self::Gitflow,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum FlowCmd {
+    /// 从 develop 创建 feature/<名称> 分支和工作树
+    Feature {
+        project: String,
+        /// 短名称；可带 feature/ 前缀
+        name: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 从 develop 创建 release/<版本> 分支和工作树
+    Release {
+        project: String,
+        /// 版本或短名称；可带 release/ 前缀
+        version: String,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 从生产分支创建 hotfix/<版本> 分支和工作树
+    Hotfix {
+        project: String,
+        /// 版本或短名称；可带 hotfix/ 前缀
+        version: String,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -307,6 +387,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                     name,
                     remote,
                     default_branch,
+                    workflow,
+                    develop_branch,
                     move_repo,
                     json,
                 } => {
@@ -316,6 +398,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                             name,
                             remote,
                             default_branch,
+                            workflow: workflow.map(Into::into),
+                            develop_branch,
                         },
                     )?;
                     if move_repo {
@@ -371,6 +455,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                     name,
                     remote,
                     default_branch,
+                    workflow,
+                    develop_branch,
                     json,
                 } => {
                     let project = controller.clone_project(
@@ -379,6 +465,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                             name,
                             remote,
                             default_branch,
+                            workflow: workflow.map(Into::into),
+                            develop_branch,
                         },
                     )?;
                     if json {
@@ -402,12 +490,13 @@ fn run(cli: Cli) -> GiftResult<()> {
                             println!("（没有已登记项目）");
                             return Ok(());
                         }
-                        println!("项目\t所有权\t默认分支\t路径");
+                        println!("项目\t所有权\t工作流\t默认分支\t路径");
                         for project in &projects {
                             println!(
-                                "{}\t{}\t{}\t{}",
+                                "{}\t{}\t{}\t{}\t{}",
                                 project.id,
                                 project.ownership.as_str(),
+                                project.workflow.as_str(),
                                 project.default_branch,
                                 project.path.display()
                             );
@@ -433,6 +522,46 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
+                ProjectCmd::Workflow {
+                    id,
+                    workflow,
+                    develop_branch,
+                    json,
+                } => {
+                    let project = controller.set_project_workflow(
+                        &id,
+                        workflow.into(),
+                        develop_branch.as_deref(),
+                    )?;
+                    if json {
+                        print_json(&project.summary())
+                    } else {
+                        println!("已更新项目工作流: {}", project.id);
+                        print_project(&project.summary(), "");
+                        Ok(())
+                    }
+                }
+            }
+        }
+        Commands::Flow { command } => {
+            let root = resolve_root(cli.root)?;
+            let controller = Controller::open(&root)?;
+            match command {
+                FlowCmd::Feature {
+                    project,
+                    name,
+                    json,
+                } => run_flow(&controller, &project, FlowKind::Feature, &name, json),
+                FlowCmd::Release {
+                    project,
+                    version,
+                    json,
+                } => run_flow(&controller, &project, FlowKind::Release, &version, json),
+                FlowCmd::Hotfix {
+                    project,
+                    version,
+                    json,
+                } => run_flow(&controller, &project, FlowKind::Hotfix, &version, json),
             }
         }
         Commands::Dir { command } => {
@@ -728,13 +857,39 @@ end"#
     Ok(())
 }
 
+fn run_flow(
+    controller: &Controller,
+    project: &str,
+    kind: FlowKind,
+    name: &str,
+    json: bool,
+) -> GiftResult<()> {
+    let result = controller.flow_add(project, kind, name)?;
+    if json {
+        print_json(&result)
+    } else {
+        println!(
+            "已创建 Gitflow {} 分支与工作树: {}（基于 {}）-> {}",
+            kind.as_str(),
+            result.branch,
+            result.base,
+            result.worktree.path.display()
+        );
+        Ok(())
+    }
+}
+
 fn print_project(project: &ProjectSummary, indent: &str) {
     println!(
-        "{indent}所有权: {}；默认分支: {}；远端: {}",
+        "{indent}工作流: {}；所有权: {}；默认分支: {}；远端: {}",
+        project.workflow.as_str(),
         project.ownership.as_str(),
         project.default_branch,
         project.remote.as_deref().unwrap_or("无")
     );
+    if let Some(develop) = &project.develop_branch {
+        println!("{indent}集成分支: {develop}");
+    }
     println!("{indent}路径: {}", project.path.display());
     println!("{indent}工作树根: {}", project.worktree_root.display());
 }

@@ -23,7 +23,11 @@
 | `gift project add ... --json` | `ProjectAddResult` |
 | `gift project clone ... --json` | `ProjectSummary` |
 | `gift project migrate ... --json` | `MigrateResult` |
+| `gift project workflow <id> <trunk\|gitflow> --json` | `ProjectSummary` |
 | `gift project remove ... --json` | `RemovedProject` |
+| `gift flow feature <id> <name> --json` | `FlowResult` |
+| `gift flow release <id> <version> --json` | `FlowResult` |
+| `gift flow hotfix <id> <version> --json` | `FlowResult` |
 | `gift dir add <path> ... --json` | `DirectorySummary` |
 | `gift dir list --json` | `DirectorySummary[]` |
 | `gift dir remove <id> --json` | `RemovedDirectory` |
@@ -50,13 +54,17 @@
   "ownership": "managed",
   "remote": "origin",
   "default_branch": "main",
-  "worktree_root": "/home/me/workhub/worktrees/demo"
+  "worktree_root": "/home/me/workhub/worktrees/demo",
+  "workflow": "gitflow",
+  "develop_branch": "develop"
 }
 ```
 
 - `ownership`：`adopted` 或 `managed`；
 - `remote` 可以为 `null`；
 - `path`、`worktree_root` 是绝对路径（`worktree_root` 由控制目录和清单中的相对路径拼成）。
+- `workflow` 为 `trunk` 时省略；启用 Gitflow 时为 `gitflow`；
+- `develop_branch` 只在 Gitflow 项目出现，缺省 `develop`。
 
 ### DirectorySummary
 
@@ -121,6 +129,29 @@
 
 - `error` 只在项目仓库不可读或工作树拓扑读取失败时出现；
 - 一个项目有 `error` 不影响其他项目。
+
+### FlowResult
+
+```json
+{
+  "project": "demo",
+  "kind": "feature",
+  "branch": "feature/login",
+  "base": "develop",
+  "worktree": {
+    "path": "/home/me/workhub/worktrees/demo/feature~login",
+    "branch": "feature/login",
+    "primary": false,
+    "managed": true
+  }
+}
+```
+
+- `kind`：`feature`、`release` 或 `hotfix`；
+- `branch`：实际创建的分支名；
+- `base`：实际起点分支（feature/release 为 `develop`，hotfix 为生产分支）；
+- `worktree`：创建出的工作树，字段同 `WorktreeInfo`；
+- 该命令只创建分支和工作树，不执行合并、Tag 或删除分支。
 
 ### InitResult
 

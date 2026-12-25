@@ -4,6 +4,10 @@
 
 ### 新增
 
+- 项目可选 Gitflow 工作流：清单支持 `workflow = "gitflow"` 和 `develop_branch`，`project add/clone --workflow gitflow --develop-branch <分支>`、`gift project workflow` 可启用或关闭；默认仍为 `trunk`。
+- 新增 `gift flow feature|release|hotfix`：feature/release 从 `develop` 开始，hotfix 从生产分支开始，只创建分支和工作树；JSON 输出 `FlowResult`，包含 kind、branch、base 和 worktree。
+- `worktree add --from` 支持解析本地分支、远端分支（自动转成 `<remote>/<branch>`）以及 Tag/提交，修复只有远端 `develop` 时无法作为起点的问题。
+- 新增 `docs/gitflow.md` 和 `CONTRIBUTING.md`；gift 仓库自身采用 `main`/`develop`/`feature/*`/`release/*`/`hotfix/*` Gitflow 分支模型。
 - `project migrate` 支持含 linked worktree 的仓库：按分支编码把工作树移入 `worktree_root`，移动主仓库后执行 `git worktree repair`，并验证每个工作树可读；失败时回滚主仓库和工作树。
 - 含子模块的链接工作树不再依赖会拒绝它们的 `git worktree move`：手动移动目录并同步顶层 `.git`/`gitdir`、嵌套子模块的 `.git` 文件和 `core.worktree`；迁移后用 `git submodule status --recursive` 验证。
 - `project migrate --dry-run --json` 增加 `worktree_moves` 计划，报告每个工作树的来源、目标、分支和是否实际移动。

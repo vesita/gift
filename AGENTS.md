@@ -9,13 +9,23 @@
 - 删除工作树只允许项目 `worktree_root` 下的路径；脏、合并/变基中、当前目录在其中的工作树拒绝删除。
 - 迁移仓库必须保守：拒绝子模块检出、项目路径本身是 linked worktree、锁定/prunable 工作树、合并/变基中；脏主工作树或链接工作树需显式 `--force`；普通链接工作树用 `git worktree move` 移入 `worktree_root`，含子模块的工作树手动移动并同步子模块 `.git`/`core.worktree`，主仓库移动后用 `git worktree repair` 修复元数据；任何一步失败都尝试回滚。
 - 用户目录只登记不管理：`gift dir add` 只接受控制目录内、已存在且不与 `.gift/`、`projects/`、`worktrees/`、项目或工作树重叠的目录；`gift dir remove` 只移除登记，不删除目录或内容；不要把用户目录纳入项目/工作树扫描或清理。
+- Gitflow 是可选工作流：`workflow` 缺省 `trunk`；启用 `gitflow` 时生产分支是 `default_branch`，集成分支是 `develop_branch`（缺省 `develop`），且 `develop` 必须已存在；`flow feature/release` 从 `develop` 开始，`flow hotfix` 从生产分支开始；`flow` 只创建分支和工作树，不合并、不 tag、不删除分支；`worktree add --from` 要能解析本地分支、远端分支和可解析的 Tag/提交。
 - 项目锁使用 `fcntl` 记录锁加进程内登记；不要改回 `flock`，`git` 子进程在 fork/exec 之间会短暂共享锁描述符。
 - TUI 不使用 `--force`；删除前必须二次确认；长操作放后台线程，不阻塞事件循环。
 - TUI 颜色/图标按终端能力降级：`NO_COLOR`、`COLORTERM`/`TERM`、`GIFT_TUI_ICONS`；默认 ASCII，无颜色时用反显，不依赖 Nerd Font。
 - 自举：gift 管理自己的仓库和工作树；`gift self bootstrap` 只登记源码仓库，不移动；`gift self install` 显式执行 `cargo build --release --locked` 并原子替换二进制，不自动 fetch/push。
-- 测试使用真实临时 Git 仓库；不要用 mock 替代 Git 行为。
+- 测试使用真实临时 Git 仓库；不要用 mock 替代 Git 行为；Gitflow 测试覆盖 feature/release/hotfix 基点和远端 develop。
 - 安装/卸载脚本必须幂等、fail-closed、支持 dry-run；用内容比较和可执行性核对结果，只删除指定二进制，不碰控制目录；不要默认 `sudo`。
 - 提交信息：`type(scope): 中文标题`，空行后写正文；不要自动 push。
+
+## 仓库自身的 Gitflow
+
+- `main` 是生产分支，只接受 `release/*`、`hotfix/*` 合并并打 Tag；不要直接向 `main` 提交；
+- `develop` 是集成分支；功能从 `develop` 切 `feature/*`，完成后 `git merge --no-ff` 回 `develop`；
+- `release/*` 从 `develop` 开始，合回 `main` 和 `develop`；`hotfix/*` 从 `main` 开始，合回 `main` 和 `develop`；
+- 合并使用 `--no-ff`；合并后删除已合并的本地功能/发布/热修复分支；
+- 不自动 push，不自动删除远程分支；
+- 具体步骤见 `CONTRIBUTING.md`，工具侧用法见 `docs/gitflow.md`。
 
 ## 验证
 
@@ -29,6 +39,7 @@ bash -n scripts/install.sh scripts/uninstall.sh
 ## 文档
 
 - 用户入口是 `README.md`；架构与不变量在 `docs/architecture.md`；AI/自动化契约在 `docs/ai-integration.md`；JSON 字段在 `docs/json-api.md`。
+- Gitflow 用法在 `docs/gitflow.md`；仓库自身贡献流程在 `CONTRIBUTING.md`。
 - 修改 CLI 参数或 JSON 字段时，同步更新 `docs/json-api.md`、`README.md` 和 `CHANGELOG.md`。
 - JSON 输出统一使用 `{"schema_version": 1, "data": ...}`；破坏性结构变化递增 `schema_version`，新增可选字段保持版本并允许调用方忽略未知字段。
 

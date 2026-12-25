@@ -2,13 +2,15 @@
 
 任意 Git 仓库的多项目工作树控制器。工具占据一个控制目录，内部状态全部收在 `.gift/`，项目由工具登记，工作树由工具创建与删除；首版只做项目登记、仓库迁移和工作树生命周期，**不自动合并、不自动清理、不自动 fetch/push**。
 
-`gift` 不依赖任何特定项目，也不要求仓库里有任何特定文件、分支模型或脚本；任何 Git 仓库都可以登记进来。
+`gift` 不依赖任何特定项目，也不要求仓库里有任何特定文件或脚本；默认不要求分支模型，也可以显式启用 Gitflow（`main`/`develop`/`feature`/`release`/`hotfix`）。任何 Git 仓库都可以登记进来。
 
 ## 文档
 
 - [架构与不变量](docs/architecture.md)：分层、控制目录、锁、状态查询和安全规则。
+- [Gitflow 工作流](docs/gitflow.md)：gift 的 Gitflow 配置、分支/工作树创建规则和手工收尾流程。
 - [AI 集成指南](docs/ai-integration.md)：非交互调用、推荐循环、错误处理和自动化注意事项。
 - [JSON API 参考](docs/json-api.md)：`--json` 输出契约和字段说明。
+- [贡献指南](CONTRIBUTING.md)：gift 仓库自身使用的 Gitflow 分支模型、提交和发布流程。
 - [变更记录](CHANGELOG.md)。
 
 ## 快速开始
@@ -26,6 +28,10 @@ gift worktree add demo feat/login --new
 gift worktree list demo
 gift status
 gift doctor
+
+# 可选：仓库已有 develop 分支时启用 Gitflow
+gift project workflow demo gitflow --develop-branch develop
+gift flow feature demo login
 
 mkdir -p misc
 gift dir add misc --name misc
@@ -94,16 +100,59 @@ path = "misc"
 
 两种项目在 `project remove` 时都**只移除登记**，不删除仓库。默认情况下，项目还有工具管理工作树时拒绝移除登记；仓库不可读时也会报错。`--force` 可以越过这些检查，但仍只移除登记，不删除仓库或工作树。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
 
+## Gitflow 工作流
+
+gift 默认使用 `trunk` 工作流：不假设分支模型，新分支默认从项目默认分支开始。启用 Gitflow 后，项目需要有一个 `develop` 集成分支；生产分支继续使用项目的 `default_branch`（通常是 `main` 或 `master`）：
+
+```bash
+gift project workflow demo gitflow --develop-branch develop
+# 或在登记/克隆时直接启用
+gift project add /path/to/repo --name demo --workflow gitflow --develop-branch develop
+gift project clone <URL> --name demo --workflow gitflow --develop-branch develop
+```
+
+Gitflow 项目用 `gift flow` 创建分支和工作树：
+
+```bash
+gift flow feature demo login       # develop -> feature/login
+gift flow release demo 1.2.0       # develop -> release/1.2.0
+gift flow hotfix demo 1.2.1        # main/master -> hotfix/1.2.1
+```
+
+- `feature` 和 `release` 从 `develop` 开始，`hotfix` 从生产分支开始；
+- 短名称会自动加 `<类型>/` 前缀，也可以直接传完整的 `feature/login`、`release/1.2.0`、`hotfix/1.2.1`；
+- 基分支可以只在远端存在，gift 会解析为 `origin/<分支>`；
+- 工作树仍放在 `worktrees/<项目>/`，例如 `feature/login` → `worktrees/demo/feature~login`；
+- gift **只创建分支和工作树**，不合并、不 tag、不删除分支。Feature 合回 develop、Release/Hotfix 合回 main 并回灌 develop，仍用显式 Git 命令完成，完整示例见 [Gitflow 工作流](docs/gitflow.md)；
+- 切换回 `trunk`：`gift project workflow demo trunk`。
+
+清单中对应字段是可选的；不写 `workflow` 就等价于 `trunk`：
+
+```toml
+[projects.demo]
+path = "projects/demo"
+ownership = "managed"
+remote = "origin"
+default_branch = "main"
+worktree_root = "worktrees/demo"
+workflow = "gitflow"
+develop_branch = "develop"
+```
+
 ## 命令
 
 ```text
 gift init [目录] [--json]
-gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--move] [--json]
-gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--json]
+gift [--root <控制目录>] project add <仓库路径> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--move] [--json]
+gift [--root <控制目录>] project clone <URL> [--name <名>] [--remote <远端>] [--default-branch <分支>] [--workflow <trunk|gitflow>] [--develop-branch <分支>] [--json]
 gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run] [--json]
+gift [--root <控制目录>] project workflow <项目> <trunk|gitflow> [--develop-branch <分支>] [--json]
 gift [--root <控制目录>] project list [--json]
 gift [--root <控制目录>] project show <项目> [--json]
 gift [--root <控制目录>] project remove <项目> [--force] [--json]
+gift [--root <控制目录>] flow feature <项目> <名称> [--json]
+gift [--root <控制目录>] flow release <项目> <版本> [--json]
+gift [--root <控制目录>] flow hotfix <项目> <版本> [--json]
 gift [--root <控制目录>] dir add <目录> [--name <名>] [--json]
 gift [--root <控制目录>] dir list [--json]
 gift [--root <控制目录>] dir remove <名> [--json]
@@ -146,13 +195,14 @@ gift cd demo feat/login
 首版刻意只做确定性操作：
 
 - 不自动 `fetch`、`push`、创建 Tag、合并或变基；
+- Gitflow 的 `flow` 只创建分支和工作树：不合并 feature/release/hotfix，不创建 Tag，不删除分支；启用时要求 `develop` 已存在，`feature`/`release` 从 `develop` 开始，`hotfix` 从生产分支开始；
 - 不删除分支：`worktree remove` 只删除工作树；
 - 不自动清理工作树或仓库：`project remove` 只移除登记；`worktree prune` 需要显式执行，且实际清理时只处理工具管理范围内的 prunable 元数据；
 - `project migrate` 只移动仓库、链接工作树并更新清单；含子模块的链接工作树会同步修复子模块元数据；有子模块检出、锁定或 prunable 工作树、合并/变基中时拒绝，脏主工作树或链接工作树默认拒绝（`--force` 显式越过）；失败时尝试回滚；
 - `project clone` 不递归初始化子模块；需要时由项目自己执行；
 - 用户目录只登记不管理：gift 不创建、不移动、不删除其中的内容；用户目录不能与 `.gift/`、`projects/`、`worktrees/`、项目仓库或工作树重叠，项目也不能登记在用户目录内；
 - 不执行项目脚本；门禁、合并、子模块初始化等流程能力尚未提供；
-- `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；
+- `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；起点可以是本地/远端分支、Tag 或提交，远端分支会解析为 `<remote>/<分支>`；
 - `worktree remove` 只删除项目 `worktree_root` 下的工作树；主检出、bare、外部工作树不会被视为工具管理；脏工作树、合并/变基/拣选/回退中的工作树拒绝删除，`--force` 只能显式越过未提交改动检查；
 - `worktree remove --dry-run` 只做检查；`worktree prune --dry-run` 只报告将清理的元数据；
 - 当前目录位于要删除的工作树内时拒绝删除；
@@ -162,6 +212,7 @@ gift cd demo feat/login
 ## 任意仓库的边界
 
 - 默认分支按「远端 HEAD → 本地 `main` → 本地 `master` → 当前分支 → 第一个本地分支 → `main`」推断，也可用 `--default-branch` 覆盖；
+- 默认工作流是 `trunk`；启用 `gitflow` 后，`default_branch` 视为生产分支，`develop_branch` 视为集成分支（缺省 `develop`），两者都必须存在（本地或远端）；
 - 远端默认取 `origin`，否则取唯一远端；没有远端也能登记；
 - 支持普通 clone、bare 仓库和 linked worktree；项目路径若是子目录，会归一到仓库顶层；
 - 仓库已有的手工工作树会显示为「外部」，工具不会删除它们；只有 `worktrees/<项目>/` 下的工作树标记为「工具管理」；
@@ -235,11 +286,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
+测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、Gitflow 配置与 feature/release/hotfix 基点、远端 develop、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
 
 ## 尚未提供
 
 - 自动合并、同步、门禁、发布流程；
+- Gitflow 的 finish 自动化（合并、打 Tag、删除分支仍由显式 Git 命令完成）；
 - 子模块初始化、提交模板、fetch/push；
 - 复制被忽略文件、初始化脚本、hooks；
 - 跨文件系统迁移（会直接报错，需改用 `project clone`）；
