@@ -44,10 +44,19 @@ pub struct ProjectEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DirectoryEntry {
+    /// 用户自由管理目录；始终是控制目录下的相对路径，gift 只登记不管理内容。
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectEntry>,
+    #[serde(default)]
+    pub directories: BTreeMap<String, DirectoryEntry>,
 }
 
 impl Default for Manifest {
@@ -55,6 +64,7 @@ impl Default for Manifest {
         Self {
             version: MANIFEST_VERSION,
             projects: BTreeMap::new(),
+            directories: BTreeMap::new(),
         }
     }
 }
@@ -74,6 +84,18 @@ impl Manifest {
             if !valid_project_id(id) {
                 return Err(GiftError::Manifest(format!(
                     "清单中的项目名不合法：{id}；只允许字母、数字、连字符和下划线，且不能以连字符开头"
+                )));
+            }
+        }
+        for id in manifest.directories.keys() {
+            if !valid_project_id(id) {
+                return Err(GiftError::Manifest(format!(
+                    "清单中的目录名不合法：{id}；只允许字母、数字、连字符和下划线，且不能以连字符开头"
+                )));
+            }
+            if manifest.projects.contains_key(id) {
+                return Err(GiftError::Manifest(format!(
+                    "清单中的名称同时用于项目和用户目录：{id}；请改用不同的名称"
                 )));
             }
         }
@@ -128,6 +150,12 @@ pub struct ProjectSummary {
     pub remote: Option<String>,
     pub default_branch: String,
     pub worktree_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectorySummary {
+    pub id: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,6 +256,18 @@ pub struct MigrateResult {
     pub moved: bool,
     pub ownership_before: Ownership,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worktree_moves: Vec<WorktreeMove>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeMove {
+    /// None 表示 detached 工作树。
+    pub branch: Option<String>,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    /// dry-run 时为 false；目标原本就在 worktree_root 下时也为 false。
+    pub moved: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -235,6 +275,11 @@ pub struct ProjectOptions {
     pub name: Option<String>,
     pub remote: Option<String>,
     pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirectoryOptions {
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -520,6 +520,127 @@ fn project_migrate_supports_dry_run_then_moves() {
 }
 
 #[test]
+fn project_migrate_moves_linked_worktree_and_reports_plan_json() {
+    let temp = TempDir::new().expect("临时目录");
+    let repo = make_repo(temp.path(), "product", "main");
+    git(&repo, &["branch", "feature"]);
+    let manual = temp.path().join("manual-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            manual.to_str().expect("UTF-8 路径"),
+            "feature",
+        ],
+    );
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    gift(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "add",
+        repo.to_str().expect("UTF-8 路径"),
+        "--name",
+        "demo",
+    ])
+    .assert()
+    .success();
+
+    let dry = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["worktree_moves"][0]["branch"], "feature");
+    assert_eq!(dry["worktree_moves"][0]["moved"], false);
+    assert!(manual.exists());
+
+    let moved = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "project",
+        "migrate",
+        "demo",
+        "--json",
+    ]);
+    let target = control.join("worktrees/demo/feature");
+    assert_eq!(moved["worktree_moves"][0]["moved"], true);
+    assert_eq!(
+        moved["worktree_moves"][0]["destination"],
+        target
+            .canonicalize()
+            .expect("目标工作树")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+    assert!(target.join("README.md").is_file());
+    assert!(!manual.exists());
+    assert!(!repo.exists());
+}
+
+#[test]
+fn dir_commands_register_list_and_remove_without_touching_content() {
+    let temp = TempDir::new().expect("临时目录");
+    let control = temp.path().join("control");
+    gift(&["init", control.to_str().expect("UTF-8 路径")])
+        .assert()
+        .success();
+    let misc = control.join("misc");
+    fs::create_dir_all(&misc).expect("创建用户目录");
+    write(&misc.join("notes.txt"), "keep\n");
+
+    let added = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "dir",
+        "add",
+        misc.to_str().expect("UTF-8 路径"),
+        "--name",
+        "misc",
+        "--json",
+    ]);
+    assert_eq!(added["id"], "misc");
+    assert_eq!(
+        added["path"],
+        misc.canonicalize()
+            .expect("用户目录")
+            .to_str()
+            .expect("UTF-8 路径")
+    );
+
+    let list = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "dir",
+        "list",
+        "--json",
+    ]);
+    assert_eq!(list[0]["id"], "misc");
+
+    let removed = json_stdout(&[
+        "--root",
+        control.to_str().expect("UTF-8 路径"),
+        "dir",
+        "remove",
+        "misc",
+        "--json",
+    ]);
+    assert_eq!(removed["removed"], true);
+    assert_eq!(
+        fs::read_to_string(misc.join("notes.txt")).expect("内容保留"),
+        "keep\n"
+    );
+}
+
+#[test]
 fn self_bootstrap_registers_the_gift_repository() {
     let temp = TempDir::new().expect("临时目录");
     let control = temp.path().join("gift-hub");

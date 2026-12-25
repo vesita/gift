@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use gift_core::{
-    Controller, DoctorReport, DoctorStatus, GiftError, GiftResult, MigrateResult, Ownership,
-    ProjectOptions, ProjectStatus, ProjectSummary, WorktreeAddOptions, WorktreeInfo, find_root,
+    Controller, DirectoryOptions, DoctorReport, DoctorStatus, GiftError, GiftResult, MigrateResult,
+    Ownership, ProjectOptions, ProjectStatus, ProjectSummary, WorktreeAddOptions, WorktreeInfo,
+    find_root,
 };
 
 #[derive(Debug, Parser)]
@@ -46,6 +47,13 @@ enum Commands {
     Project {
         #[command(subcommand)]
         command: ProjectCmd,
+    },
+
+    /// 登记、查看或移除用户自由管理的目录
+    #[command(alias = "directory")]
+    Dir {
+        #[command(subcommand)]
+        command: DirCmd,
     },
 
     /// 查看、创建或删除工作树
@@ -107,7 +115,7 @@ enum ProjectCmd {
         /// 指定默认分支；默认从远端 HEAD 或本地分支推断
         #[arg(long)]
         default_branch: Option<String>,
-        /// 登记后立即把仓库迁移到 projects/<项目>（要求干净且没有链接工作树）
+        /// 登记后立即把仓库迁移到 projects/<项目>；链接工作树会一并迁入
         #[arg(long = "move")]
         move_repo: bool,
         /// 以 JSON 输出到标准输出
@@ -115,10 +123,10 @@ enum ProjectCmd {
         json: bool,
     },
 
-    /// 把已登记仓库移动到 projects/<项目> 并改为 managed
+    /// 把已登记仓库移动到 projects/<项目> 并改为 managed；链接工作树一并迁入
     Migrate {
         id: String,
-        /// 允许迁移有未提交改动的主工作树
+        /// 允许迁移有未提交改动的主工作树或链接工作树
         #[arg(long)]
         force: bool,
         /// 只检查并显示计划，不移动仓库、不写清单
@@ -167,6 +175,35 @@ enum ProjectCmd {
         /// 仓库不可读或仍有工作树时也移除登记（不删除任何数据）
         #[arg(long)]
         force: bool,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DirCmd {
+    /// 登记一个已存在的用户目录；不移动、不修改、不删除
+    Add {
+        path: PathBuf,
+        /// 目录名；默认取目录最后一段
+        #[arg(long)]
+        name: Option<String>,
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 列出用户自由管理的目录
+    List {
+        /// 以 JSON 输出到标准输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 只移除用户目录登记；目录和内容不会被删除
+    Remove {
+        id: String,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -398,6 +435,49 @@ fn run(cli: Cli) -> GiftResult<()> {
                 }
             }
         }
+        Commands::Dir { command } => {
+            let root = resolve_root(cli.root)?;
+            let mut controller = Controller::open(&root)?;
+            match command {
+                DirCmd::Add { path, name, json } => {
+                    let directory = controller.add_directory(&path, DirectoryOptions { name })?;
+                    if json {
+                        print_json(&directory)
+                    } else {
+                        println!(
+                            "已登记用户目录: {} -> {}（内容仍由用户自由管理）",
+                            directory.id,
+                            directory.path.display()
+                        );
+                        Ok(())
+                    }
+                }
+                DirCmd::List { json } => {
+                    let directories = controller.directories()?;
+                    if json {
+                        print_json(&directories)
+                    } else if directories.is_empty() {
+                        println!("（没有已登记的用户目录）");
+                        Ok(())
+                    } else {
+                        println!("目录\t路径");
+                        for directory in &directories {
+                            println!("{}\t{}", directory.id, directory.path.display());
+                        }
+                        Ok(())
+                    }
+                }
+                DirCmd::Remove { id, json } => {
+                    controller.remove_directory(&id)?;
+                    if json {
+                        print_json(&RemovedDirectory { id, removed: true })
+                    } else {
+                        println!("已移除用户目录登记: {id}（目录和内容未删除）");
+                        Ok(())
+                    }
+                }
+            }
+        }
         Commands::Worktree { command } => {
             let root = resolve_root(cli.root)?;
             let controller = Controller::open(&root)?;
@@ -571,6 +651,12 @@ struct RemovedProject {
 }
 
 #[derive(serde::Serialize)]
+struct RemovedDirectory {
+    id: String,
+    removed: bool,
+}
+
+#[derive(serde::Serialize)]
 struct WorktreePath {
     path: PathBuf,
 }
@@ -682,6 +768,30 @@ fn print_migration(result: &MigrateResult) {
         println!("已更新项目所有权: {} -> managed", result.id);
     } else {
         println!("项目已是 managed: {}", result.destination.display());
+    }
+    for row in &result.worktree_moves {
+        let branch = row.branch.as_deref().unwrap_or("(detached)");
+        if result.dry_run {
+            if row.source == row.destination {
+                println!(
+                    "[dry-run] 工作树已在目标位置: {branch} -> {}",
+                    row.destination.display()
+                );
+            } else {
+                println!(
+                    "[dry-run] 将移动工作树: {branch} -> {} -> {}",
+                    row.source.display(),
+                    row.destination.display()
+                );
+            }
+        } else if row.moved {
+            println!("已移动工作树: {branch} -> {}", row.destination.display());
+        } else {
+            println!(
+                "工作树已在目标位置: {branch} -> {}",
+                row.destination.display()
+            );
+        }
     }
 }
 

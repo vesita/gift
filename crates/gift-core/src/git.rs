@@ -72,6 +72,39 @@ pub fn run_ok_owned(repo: &Path, args: &[String]) -> GiftResult<Output> {
     run_ok(repo, &borrowed)
 }
 
+/// 直接操作指定 Git 配置文件，不依赖仓库发现。
+///
+/// 子模块元数据损坏时，`git -C <gitdir> config --file ...` 仍会先尝试发现仓库并因
+/// 旧的 `core.worktree` 失败；修复元数据时必须绕开仓库发现。
+pub fn config_file(file: &Path, args: &[&str]) -> GiftResult<Output> {
+    let mut command = Command::new("git");
+    command.arg("config").arg("--file").arg(file).args(args);
+    for name in SCRUBBED_ENV {
+        command.env_remove(name);
+    }
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command.stdin(Stdio::null());
+    command.output().map_err(|e| GiftError::io(file, e))
+}
+
+pub fn set_config_file(file: &Path, key: &str, value: &str) -> GiftResult<()> {
+    let args = ["--replace-all", key, value];
+    let output = config_file(file, &args)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(GiftError::Git {
+        command: format!("git config --file {} {}", file.display(), args.join(" ")),
+        stderr: if stderr.is_empty() {
+            format!("退出码 {}", output.status)
+        } else {
+            stderr
+        },
+    })
+}
+
 pub fn text(repo: &Path, args: &[&str]) -> GiftResult<String> {
     let output = run_ok_readonly(repo, args)?;
     String::from_utf8(output.stdout)

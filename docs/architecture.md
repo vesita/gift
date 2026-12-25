@@ -36,11 +36,13 @@ workhub/
     locks/
   projects/
   worktrees/<项目>/<分支>
+  misc/                  # 示例：用户自由管理目录
 ```
 
 - `.gift/projects.toml` 是意图清单，只记录项目登记和项目级配置。
 - `projects/` 是 managed 项目的主检出。
 - `worktrees/` 是工具创建的工作树；`worktrees/<项目>/` 是该项目的 `worktree_root`。
+- 其他根目录内容由用户自由管理；gift 不扫描、不移动、不删除。`gift dir` 可以把其中的现有目录登记到清单，便于声明和 `doctor` 检查。
 - 分支里的 `/` 编码为 `~`，避免嵌套目录和 `foo`/`foo/bar` 冲突；Git 分支名不允许 `~`，因此编码是单射。
 
 清单字段：
@@ -54,12 +56,17 @@ ownership = "managed"
 remote = "origin"
 default_branch = "main"
 worktree_root = "worktrees/demo"
+
+[directories.misc]
+path = "misc"
 ```
 
 `ownership`：
 
 - `adopted`：登记现有仓库，不移动、不修改原仓库；
 - `managed`：由 `project clone` 或 `project migrate` 放到 `projects/<项目>`。
+
+`directories` 只记录用户目录的路径，gift 不管理其内容。登记要求目录已存在、位于控制目录内，且不与 `.gift/`、`projects/`、`worktrees/`、项目仓库或工作树重叠；项目也不能登记在用户目录内。未登记的根目录内容等价于 Git 的未跟踪文件：gift 不会触碰，登记只是显式声明。`gift dir remove` 只移除登记，不删除目录。
 
 ## 清单是意图，Git 是事实
 
@@ -137,7 +144,16 @@ worktree_root = "worktrees/demo"
 
 失败不会留下半成品，也不会误删调用前已经存在的目标目录。错误输出会对 URL 的 userinfo 和 query 脱敏。
 
-`project migrate` 只移动同一文件系统内的仓库，拒绝链接工作树、子模块检出、进行中的操作和脏主工作树（`--force` 显式越过）。移动后会检查 Git 元数据可读；清单写入失败时尝试移回。
+`project migrate` 只移动同一文件系统内的仓库，步骤：
+
+1. 预检子模块、项目路径本身是否为 linked worktree、主仓库和链接工作树的操作状态；锁定或 prunable 的链接工作树拒绝迁移；
+2. 为每个链接工作树规划目标 `worktree_root/<分支编码>`；已在 `worktree_root` 下的工作树原地保留；
+3. 按嵌套深度从深到浅移动工作树，先把主仓库内部或外层工作树中的工作树移出；普通工作树用 `git worktree move`，含子模块的工作树手动移动目录并同步顶层 `.git`/`gitdir`、子模块 `.git` 文件和 `core.worktree`；
+4. 移动主仓库到 `projects/<项目>`；
+5. 从新主仓库执行 `git worktree repair`，再修复子模块元数据，逐个验证工作树 Git 元数据可读；含子模块时运行 `git submodule status --recursive`；
+6. 写入清单。任何一步失败都尝试反向移动工作树、移回主仓库并再次修复元数据。
+
+脏主工作树或脏链接工作树需要显式 `--force`；进行中的操作、子模块检出、项目路径本身是 linked worktree 时拒绝。`--dry-run` 会报告工作树迁移计划但不移动任何东西。
 
 ## Git 子进程
 
@@ -147,7 +163,7 @@ worktree_root = "worktrees/demo"
 
 ## 诊断与错误
 
-- `doctor` 只读检查控制目录、清单、项目仓库、工作树和锁文件，不自动修复；
+- `doctor` 只读检查控制目录、清单、项目仓库、工作树、用户目录和锁文件，不自动修复；
 - `status`/`doctor` 按项目报告错误；
 - CLI 退出码：`0` 成功，`1` 运行时错误，`2` 参数错误；
 - 机器可读输出在 stdout，诊断和错误文本在 stderr。
@@ -156,7 +172,7 @@ worktree_root = "worktrees/demo"
 
 测试使用真实临时 Git 仓库，不使用 mock 替代 Git 行为。覆盖：
 
-- adopt/clone/migrate、bare、多项目隔离；
+- adopt/clone/migrate、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare、多项目隔离；
 - 脏工作树、外部工作树、主检出边界；
 - 合并/revert/sequencer 中保护；
 - clone 回滚、失效登记、尾随空格路径；

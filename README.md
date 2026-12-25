@@ -27,6 +27,10 @@ gift worktree list demo
 gift status
 gift doctor
 
+mkdir -p misc
+gift dir add misc --name misc
+gift dir list
+
 gift worktree remove demo feat/login
 gift project remove demo
 
@@ -60,6 +64,7 @@ workhub/
     locks/               # 项目锁与控制目录锁
   projects/              # managed 项目的主检出
   worktrees/<项目>/<分支> # 工具创建的工作树
+  misc/                  # 示例：用户自由管理目录，可任意命名
 ```
 
 清单只记录意图，运行态每次都从 Git 读取：
@@ -73,6 +78,9 @@ ownership = "managed"
 remote = "origin"
 default_branch = "master"
 worktree_root = "worktrees/demo"
+
+[directories.misc]
+path = "misc"
 ```
 
 `ownership` 有两种：
@@ -80,7 +88,9 @@ worktree_root = "worktrees/demo"
 - `adopted`：登记现有仓库，不移动、不修改原仓库；
 - `managed`：`project clone` 到控制目录的 `projects/<项目>`。
 
-`project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。迁移要求仓库位于同一文件系统、没有链接工作树、不是子模块检出、没有进行中的合并/变基；主工作树有未提交改动时需要显式 `--force`。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
+`directories` 是用户自由管理的目录：只登记控制目录内、与项目和工作树不重叠的现有目录。gift 不创建、不移动、不修改、不删除其中的内容；`gift dir remove` 也只移除登记。控制目录根下未登记的内容同样不会被 gift 触碰，类似 Git 眼中的未跟踪文件；登记只用于显式声明和 `doctor` 检查。
+
+`project migrate <项目>` 可以把已登记仓库移动到 `projects/<项目>` 并改为 `managed`；`project add <路径> --move` 会在登记后立即迁移。链接工作树会一并移动到项目的 `worktree_root`（分支里的 `/` 编码为 `~`），随后修复主仓库移动后的 Git 元数据。含子模块的链接工作树会手动移动目录，并同步顶层 `.git`/`gitdir`、各子模块的 `.git` 文件和 `core.worktree`，因为 Git 自带的 `worktree move` 会拒绝含子模块的工作树。迁移要求仓库位于同一文件系统、不是子模块检出、项目路径本身不是 linked worktree；锁定或 prunable 的链接工作树、进行中的合并/变基会被拒绝；主工作树或链接工作树有未提交改动时需要显式 `--force`。任何一步失败都会尝试把主仓库和工作树移回原位。迁移会提示使用相对路径的远端，迁移后可能需要手动更新。`project add --move` 迁移失败时项目仍保留为 adopted，可按提示修复后执行 `project migrate`。
 
 两种项目在 `project remove` 时都**只移除登记**，不删除仓库。默认情况下，项目还有工具管理工作树时拒绝移除登记；仓库不可读时也会报错。`--force` 可以越过这些检查，但仍只移除登记，不删除仓库或工作树。`worktree_root` 必须是控制目录下的相对路径，不允许 `..` 或绝对路径。
 
@@ -94,6 +104,9 @@ gift [--root <控制目录>] project migrate <项目> [--force] [--dry-run] [--j
 gift [--root <控制目录>] project list [--json]
 gift [--root <控制目录>] project show <项目> [--json]
 gift [--root <控制目录>] project remove <项目> [--force] [--json]
+gift [--root <控制目录>] dir add <目录> [--name <名>] [--json]
+gift [--root <控制目录>] dir list [--json]
+gift [--root <控制目录>] dir remove <名> [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
@@ -135,8 +148,9 @@ gift cd demo feat/login
 - 不自动 `fetch`、`push`、创建 Tag、合并或变基；
 - 不删除分支：`worktree remove` 只删除工作树；
 - 不自动清理工作树或仓库：`project remove` 只移除登记；`worktree prune` 需要显式执行，且实际清理时只处理工具管理范围内的 prunable 元数据；
-- `project migrate` 只移动仓库并更新清单；有链接工作树、子模块检出、合并/变基中时拒绝，脏主工作树默认拒绝（`--force` 显式越过）；
+- `project migrate` 只移动仓库、链接工作树并更新清单；含子模块的链接工作树会同步修复子模块元数据；有子模块检出、锁定或 prunable 工作树、合并/变基中时拒绝，脏主工作树或链接工作树默认拒绝（`--force` 显式越过）；失败时尝试回滚；
 - `project clone` 不递归初始化子模块；需要时由项目自己执行；
+- 用户目录只登记不管理：gift 不创建、不移动、不删除其中的内容；用户目录不能与 `.gift/`、`projects/`、`worktrees/`、项目仓库或工作树重叠，项目也不能登记在用户目录内；
 - 不执行项目脚本；门禁、合并、子模块初始化等流程能力尚未提供；
 - `worktree add` 只接受已有分支；新建分支必须显式 `--new`，起点默认是项目默认分支，也可用 `--from` 指定；
 - `worktree remove` 只删除项目 `worktree_root` 下的工作树；主检出、bare、外部工作树不会被视为工具管理；脏工作树、合并/变基/拣选/回退中的工作树拒绝删除，`--force` 只能显式越过未提交改动检查；
@@ -153,6 +167,7 @@ gift cd demo feat/login
 - 仓库已有的手工工作树会显示为「外部」，工具不会删除它们；只有 `worktrees/<项目>/` 下的工作树标记为「工具管理」；
 - 工作树目录名把分支里的 `/` 编码为 `~`（例如 `feat/login` → `worktrees/<项目>/feat~login`），避免嵌套路径，也便于在文件系统里直接看到分支；
 - 控制目录不能位于项目仓库内，项目也不能是控制目录本身；
+- 未登记的根目录内容不会被 gift 扫描、移动或删除；用户目录登记是可选的显式声明；
 - 首版按 UTF-8 解析 Git 输出；非 UTF-8 路径会报错；
 - Git 子进程会清理 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE` 等仓库定位变量，避免被调用方环境重定向；
 - 首版面向 Unix（Linux/macOS），因为锁和路径处理依赖 POSIX；Windows 当前无法直接编译，需要先移植锁实现。
@@ -220,7 +235,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
+测试使用真实临时 Git 仓库，覆盖自定义默认分支、adopt/clone/migrate、含链接工作树和嵌套子模块的迁移与元数据修复、用户目录登记与重叠保护、bare 仓库、多项目隔离、脏工作树保护、外部工作树限制、合并/revert/sequencer 中保护、clone 回滚、失效登记清理、主检出边界、尾随空格路径、ahead/behind、prune、doctor 和 JSON 输出。
 
 ## 尚未提供
 

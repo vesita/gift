@@ -51,6 +51,9 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | clone 并登记 | `gift --root <root> project clone <url> --json` | `ProjectSummary` |
 | 迁移仓库 | `gift --root <root> project migrate <id> --json` | `MigrateResult` |
 | 移除项目登记 | `gift --root <root> project remove <id> --json` | `RemovedProject` |
+| 登记用户目录 | `gift --root <root> dir add <path> --json` | `DirectorySummary` |
+| 列出用户目录 | `gift --root <root> dir list --json` | `DirectorySummary[]` |
+| 移除用户目录登记 | `gift --root <root> dir remove <id> --json` | `RemovedDirectory` |
 | 列出工作树 | `gift --root <root> worktree list <id> --json` | `WorktreeInfo[]` |
 | 创建工作树 | `gift --root <root> worktree add <id> <branch> --json` | `WorktreeInfo` |
 | 删除工作树 | `gift --root <root> worktree remove <id> <branch> --json` | `WorktreeInfo` |
@@ -67,6 +70,8 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 - `--force` 只越过未提交改动检查，不能越过进行中的操作检查；
 - `project remove` 只移除登记，不删除仓库或工作树；
 - `project remove --force` 只应在用户明确要求“清掉这个登记”时使用；
+- `project migrate` 会移动链接工作树并修复 Git 元数据；含子模块的工作树会同步修复子模块 `.git` 和 `core.worktree`；迁移前先看 `--dry-run --json` 的 `worktree_moves`，脏工作树需要用户明确授权 `--force`，锁定/prunable/进行中的工作树会被拒绝；
+- `dir add` 只登记已存在且不与项目/工作树重叠的目录；`dir remove` 只移除登记，不删除目录或内容；gift 永远不会修改用户目录内容；
 - `worktree prune` 实际执行时只处理工具管理范围内的 prunable 元数据；
 - 登记仓库即视为信任它的 Git hooks；gift 不会自动执行项目脚本。
 

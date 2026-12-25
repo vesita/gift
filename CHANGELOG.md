@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 新增
+
+- `project migrate` 支持含 linked worktree 的仓库：按分支编码把工作树移入 `worktree_root`，移动主仓库后执行 `git worktree repair`，并验证每个工作树可读；失败时回滚主仓库和工作树。
+- 含子模块的链接工作树不再依赖会拒绝它们的 `git worktree move`：手动移动目录并同步顶层 `.git`/`gitdir`、嵌套子模块的 `.git` 文件和 `core.worktree`；迁移后用 `git submodule status --recursive` 验证。
+- `project migrate --dry-run --json` 增加 `worktree_moves` 计划，报告每个工作树的来源、目标、分支和是否实际移动。
+- 新增用户自由管理目录：清单支持 `[directories.<id>] path = "..."`，提供 `gift dir add/list/remove`；gift 只登记、不创建/移动/修改/删除目录内容，`dir remove` 只移除登记。
+- 用户目录与 `.gift/`、`projects/`、`worktrees/`、项目仓库和工作树做双向重叠校验；项目不能登记在用户目录内，用户目录也不能覆盖项目或工作树。
+- `doctor` 增加用户目录检查；缺失目录只告警，不自动修复。
+
 ### 修复
 
 - `project clone` 改为先克隆到控制目录内的临时目录，校验成功后再原子移动；失败不会留下半成品，也不会误删调用前已存在的目标目录。

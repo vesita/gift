@@ -24,6 +24,9 @@
 | `gift project clone ... --json` | `ProjectSummary` |
 | `gift project migrate ... --json` | `MigrateResult` |
 | `gift project remove ... --json` | `RemovedProject` |
+| `gift dir add <path> ... --json` | `DirectorySummary` |
+| `gift dir list --json` | `DirectorySummary[]` |
+| `gift dir remove <id> --json` | `RemovedDirectory` |
 | `gift project list --json` | `ProjectSummary[]` |
 | `gift project show <id> --json` | `ProjectStatus[]` |
 | `gift worktree list <id> --json` | `WorktreeInfo[]` |
@@ -54,6 +57,14 @@
 - `ownership`：`adopted` 或 `managed`；
 - `remote` 可以为 `null`；
 - `path`、`worktree_root` 是绝对路径（`worktree_root` 由控制目录和清单中的相对路径拼成）。
+
+### DirectorySummary
+
+```json
+{"id": "misc", "path": "/home/me/workhub/misc"}
+```
+
+`path` 是绝对路径；目录内容由用户管理，gift 不读取、不修改。
 
 ### WorktreeInfo
 
@@ -129,7 +140,15 @@
     "dry_run": false,
     "moved": true,
     "ownership_before": "adopted",
-    "warnings": []
+    "warnings": [],
+    "worktree_moves": [
+      {
+        "branch": "feature",
+        "source": "/old/manual-worktree",
+        "destination": "/home/me/workhub/worktrees/demo/feature",
+        "moved": true
+      }
+    ]
   }
 }
 ```
@@ -146,7 +165,28 @@
   "dry_run": true,
   "moved": true,
   "ownership_before": "adopted",
-  "warnings": ["远端 origin 使用相对路径 ../upstream；迁移后可能需要更新"]
+  "warnings": ["远端 origin 使用相对路径 ../upstream；迁移后可能需要更新"],
+  "worktree_moves": [
+    {
+      "branch": "feature",
+      "source": "/old/manual-worktree",
+      "destination": "/home/me/workhub/worktrees/demo/feature",
+      "moved": false
+    }
+  ]
+}
+```
+
+`worktree_moves` 只在项目有链接工作树时出现。`branch` 为 `null` 表示 detached 工作树；`moved` 在 dry-run 或工作树原本已在 `worktree_root` 下时为 `false`，实际移动后为 `true`。dry-run 的 `destination` 是计划目标，不会移动任何目录。
+
+### WorktreeMove
+
+```json
+{
+  "branch": "feature",
+  "source": "/old/manual-worktree",
+  "destination": "/home/me/workhub/worktrees/demo/feature",
+  "moved": true
 }
 ```
 
@@ -157,6 +197,14 @@
 ```
 
 `removed` 表示登记已移除；仓库和工作树不会被删除。
+
+### RemovedDirectory
+
+```json
+{"id": "misc", "removed": true}
+```
+
+`removed` 表示登记已移除；目录和其中内容不会被删除。
 
 ### WorktreePath
 
@@ -183,7 +231,8 @@
   "git_version": "git version 2.45.0",
   "checks": [
     {"name": "Git", "status": "ok", "message": "git version 2.45.0"},
-    {"name": "项目 demo", "status": "warn", "message": "..."}
+    {"name": "项目 demo", "status": "warn", "message": "..."},
+    {"name": "用户目录 misc", "status": "ok", "message": "/home/me/workhub/misc（仅登记，gift 不修改内容）"}
   ]
 }
 ```
