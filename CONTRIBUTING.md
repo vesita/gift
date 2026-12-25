@@ -22,6 +22,8 @@ gift 仓库自身使用 [Gitflow](https://www.atlassian.com/git/tutorials/compar
 
 ## 开始开发
 
+开始前先读 [项目规则](AGENTS.md) 和 [架构与不变量](docs/architecture.md)；本文只描述仓库自身的 Gitflow 协作流程。
+
 ```bash
 git switch develop
 git pull --ff-only

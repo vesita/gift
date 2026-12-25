@@ -61,6 +61,11 @@
 - 拆分文档：`docs/architecture.md`、`docs/ai-integration.md`、`docs/json-api.md`；README 保留用户入口和命令导航。
 - 更新 README、AGENTS.md 与命令说明，明确机器接口、`--root`、`--json` 和 `--force` 的自动化边界。
 
+### 文档
+
+- 重构 `AGENTS.md` 为项目规则：补充项目定位、仓库结构、开发流程、核心不变量、测试验收和文档地图。
+- 同步 README、文档索引和 AI 指南中的当前状态表述，移除“首版/原型”与已实现能力不一致的措辞。
+
 ### 说明
 
 - 仍然不自动 fetch/push、不自动合并、不自动删除分支、不执行项目脚本；新增操作都需要显式命令或按键。

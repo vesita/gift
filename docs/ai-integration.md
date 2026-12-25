@@ -113,7 +113,7 @@ gift 使用 `fcntl` 记录锁和进程内登记，固定 `root → project` 顺�
 
 ## 限制
 
-- 首版面向 Unix（Linux/macOS），非 UTF-8 路径会报错；
+- 当前面向 Unix（Linux/macOS），非 UTF-8 路径会报错；
 - 工作树按分支定位；detached 工作树目前不能用 `worktree remove` 按路径删除；
 - 不提供 JSON 错误对象；调用方需要同时检查退出码和 stderr；
 - `self bootstrap` / `self install` 仍是人类可读输出，未提供 `--json`；
