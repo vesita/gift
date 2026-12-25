@@ -35,6 +35,9 @@ pub enum GiftError {
     #[error("任务 {0} 不存在；用 `gift task list` 查看已登记任务")]
     TaskNotFound(String),
 
+    #[error("项目 {project} 仍被引用：{references}；先移除相关项目组或任务登记")]
+    ProjectReferenced { project: String, references: String },
+
     #[error("用户目录 {0} 已登记；换一个名称或先移除登记")]
     DirectoryExists(String),
 
