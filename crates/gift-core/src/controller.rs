@@ -3353,7 +3353,7 @@ fn parse_status(text: &str) -> WorktreeStatus {
     }
 }
 
-fn operation_state(repo: &Path) -> Option<&'static str> {
+pub(crate) fn operation_state(repo: &Path) -> Option<&'static str> {
     let git_dir = git::text(repo, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let git_dir = PathBuf::from(git_dir);
     // REBASE_HEAD 可能在 rebase 结束后残留；真正进行中的 rebase 一定带 rebase-merge 或 rebase-apply。

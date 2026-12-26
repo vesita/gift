@@ -1,5 +1,6 @@
 use super::*;
 use gift_core::scm::{Change, Layer, Snapshot, patch, scan};
+use gift_core::stage::Selection;
 use std::collections::HashMap;
 
 pub(super) fn safe(text: &str) -> String {
@@ -114,7 +115,8 @@ impl Diff {
 
 enum Request {
     Scan(PathBuf),
-    Patch(PathBuf, Change),
+    Patch(PathBuf, String, Change),
+    Apply(Box<Selection>),
 }
 type Badges = HashMap<PathBuf, [char; 2]>;
 
@@ -134,12 +136,24 @@ fn badges(snapshot: &Snapshot) -> Badges {
 
 enum Reply {
     Scanned(Snapshot, Badges),
-    Patched(Diff),
+    Patched(Diff, Result<Box<Selection>, String>),
+    Applied(Result<(), String>),
+}
+
+enum Action {
+    Idle,
+    Confirm(Box<Selection>),
+    Writing,
 }
 
 type Message = (u64, Result<Reply, String>);
 
 pub(super) struct Panel {
+    target_visible: bool,
+    action: Action,
+    selection: Option<Result<Box<Selection>, String>>,
+    changed: bool,
+    notice: Option<String>,
     badges: Badges,
     dir: PathBuf,
     snapshot: Option<Snapshot>,
@@ -168,9 +182,16 @@ impl Panel {
                         let marks = badges(&snapshot);
                         Reply::Scanned(snapshot, marks)
                     }),
-                    Request::Patch(root, change) => {
-                        patch(&root, &change).map(|text| Reply::Patched(Diff::parse(&text)))
+                    Request::Patch(root, branch, change) => {
+                        let selection = Selection::capture(&root, &branch, &change)
+                            .map(Box::new)
+                            .map_err(|e| safe(&e.to_string()));
+                        patch(&root, &change)
+                            .map(|text| Reply::Patched(Diff::parse(&text), selection))
                     }
+                    Request::Apply(selection) => Ok(Reply::Applied(
+                        selection.apply().map_err(|e| safe(&e.to_string())),
+                    )),
                 };
                 if results
                     .send((id, result.map_err(|e| safe(&e.to_string()))))
@@ -181,6 +202,11 @@ impl Panel {
             }
         });
         let mut panel = Self {
+            target_visible: false,
+            action: Action::Idle,
+            selection: None,
+            changed: false,
+            notice: None,
             badges: Badges::new(),
             dir,
             snapshot: None,
@@ -216,12 +242,21 @@ impl Panel {
         self.pending
     }
     pub(super) fn reload(&mut self) {
-        self.request(Request::Scan(self.dir.clone()));
+        if !self.modal() {
+            self.request(Request::Scan(self.dir.clone()));
+        }
+    }
+    pub(super) fn modal(&self) -> bool {
+        !matches!(self.action, Action::Idle)
+    }
+    pub(super) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
     fn current(&self) -> Option<&Change> {
         self.snapshot.as_ref()?.changes.get(self.selected)
     }
     fn request(&mut self, job: Request) {
+        self.selection = None;
         self.generation = self.generation.wrapping_add(1);
         self.scanning = matches!(job, Request::Scan(_));
         self.pending = true;
@@ -232,6 +267,7 @@ impl Panel {
         }
     }
     fn failed(&mut self, error: String) {
+        self.action = Action::Idle;
         if self.scanning {
             self.snapshot = None;
             self.focused = false;
@@ -242,8 +278,12 @@ impl Panel {
     }
     fn select(&mut self, index: usize) {
         self.selected = index;
-        if let (Some(root), Some(change)) = (self.root(), self.current()) {
-            self.request(Request::Patch(root.to_owned(), change.clone()));
+        if let (Some(s), Some(change)) = (&self.snapshot, self.current()) {
+            self.request(Request::Patch(
+                s.root.clone(),
+                s.branch.clone(),
+                change.clone(),
+            ));
         } else {
             self.focused = false;
         }
@@ -282,7 +322,21 @@ impl Panel {
                     self.snapshot = Some(snapshot);
                     self.select(pos);
                 }
-                Ok(Reply::Patched(diff)) => self.view.diff = diff,
+                Ok(Reply::Patched(diff, selection)) => {
+                    self.view.diff = diff;
+                    self.selection = Some(selection);
+                }
+                Ok(Reply::Applied(result)) => {
+                    self.action = Action::Idle;
+                    self.notice = Some(match result {
+                        Ok(()) => {
+                            self.changed = true;
+                            "索引已更新，工作目录未改动".into()
+                        }
+                        Err(e) => e,
+                    });
+                    self.reload();
+                }
             }
             return true;
         }
@@ -301,9 +355,65 @@ impl Panel {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        if self.modal() {
+            if key.kind == KeyEventKind::Press
+                && key.modifiers.is_empty()
+                && matches!(self.action, Action::Confirm(_))
+            {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') => {
+                        if let Action::Confirm(s) =
+                            std::mem::replace(&mut self.action, Action::Idle)
+                        {
+                            self.selection = Some(Ok(s));
+                        }
+                    }
+                    KeyCode::Char('y') if self.target_visible => {
+                        if let Action::Confirm(s) =
+                            std::mem::replace(&mut self.action, Action::Writing)
+                        {
+                            self.request(Request::Apply(s));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        self.notice = None;
         match key.code {
             KeyCode::Char('r') => self.reload(),
             _ if self.scanning || self.current().is_none() => {}
+            KeyCode::Char(c @ ('s' | 'u'))
+                if key.modifiers.is_empty() && key.kind == KeyEventKind::Press =>
+            {
+                let change = self.current()?;
+                if !matches!(
+                    (c, change.layer),
+                    ('s', Layer::Unstaged | Layer::Untracked) | ('u', Layer::Staged)
+                ) {
+                    self.notice = Some("s 适用于未暂存或未跟踪，u 适用于已暂存".into());
+                } else if self.snapshot.as_ref()?.changes.iter().any(|other| {
+                    other.layer == Layer::Conflict
+                        || other != change
+                            && (other.path == change.path
+                                || other.old_path.as_ref() == Some(&change.path))
+                }) {
+                    self.notice = Some("冲突、重命名或部分暂存请用 Git 处理".into());
+                } else {
+                    match self.selection.take() {
+                        Some(Ok(s)) => {
+                            self.target_visible = false;
+                            self.action = Action::Confirm(s);
+                        }
+                        Some(Err(e)) => {
+                            self.notice = Some(e.clone());
+                            self.selection = Some(Err(e));
+                        }
+                        None => self.notice = Some("请等差异加载完成或按 r 刷新".into()),
+                    }
+                }
+            }
             KeyCode::Tab | KeyCode::BackTab => self.focused = !self.focused,
             KeyCode::Char('[' | ']') if !self.view.diff.hunks.is_empty() => {
                 self.focused = true;
@@ -350,15 +460,69 @@ impl Panel {
         if body.width > 0 {
             self.preview(frame, body, theme);
         }
-        let hint = if let Some(e) = &self.error {
+        let hint = if matches!(self.action, Action::Writing) {
+            Line::styled("正在核验并更新索引…", theme.warning_style())
+        } else if matches!(self.action, Action::Confirm(_))
+            && let Some(c) = self.current()
+        {
+            let action = if c.layer == Layer::Staged {
+                "取消暂存"
+            } else {
+                "暂存"
+            };
+            let width = main.width.min(120);
+            let height = main.height.min(28);
+            let popup = Rect::new(
+                main.x + (main.width - width) / 2,
+                main.y + (main.height - height) / 2,
+                width,
+                height,
+            );
+            frame.render_widget(Clear, popup);
+            let block = panel_block(format!(" {action}整文件 · {} ", c.status), theme)
+                .border_style(theme.warning_style());
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let mut rows = Vec::new();
+            for (label, value) in [
+                ("分支", self.branch().unwrap_or_default()),
+                ("工作树", self.dir.to_str().unwrap_or_default()),
+                ("文件", c.path.to_str().unwrap_or_default()),
+            ] {
+                let mut row = format!("{label} ");
+                let mut used = Line::from(row.as_str()).width();
+                for ch in safe(&value.replace('\\', "\\\\")).chars() {
+                    let n = Span::raw(ch.to_string()).width();
+                    if used + n > usize::from(inner.width) {
+                        rows.push(Line::raw(row));
+                        row = String::new();
+                        used = 0;
+                    }
+                    row.push(ch);
+                    used += n;
+                }
+                rows.push(Line::raw(row));
+            }
+            let visible = inner.width >= 24 && rows.len() <= usize::from(inner.height);
+            self.target_visible = visible;
+            frame.render_widget(Paragraph::new(rows).style(theme.accent_style()), inner);
+            Line::styled(
+                if visible {
+                    "y 确认  n/Esc 取消 · 仅更新索引"
+                } else {
+                    "请放大终端 · Esc 取消"
+                },
+                theme.warning_style(),
+            )
+        } else if let Some(e) = self.error.as_ref().or(self.notice.as_ref()) {
             Line::styled(e.as_str(), theme.warning_style())
         } else if self.scanning {
             Line::styled("正在读取 Git 变更…", theme.muted_style())
         } else if narrow {
-            Line::from("Tab 切换  [ ] 块  Enter 源码  r 刷新")
+            Line::from("s 暂存  u 取消暂存  Tab 切换  r 刷新")
         } else {
             Line::from(
-                " Tab 文件/差异  ↑↓ 选择  ←→ 横移  PgUp/Dn 翻页  [ ] 变更块  Enter 源码  r 刷新",
+                " s 暂存  u 取消暂存  Tab 切换  ↑↓ 选择  ←→ 横移  [ ] 变更块  Enter 源码  r 刷新",
             )
         };
         frame.render_widget(Paragraph::new(hint), hints);
@@ -642,6 +806,51 @@ mod tests {
             .map(|c| c.symbol())
             .collect::<String>()
             .replace(' ', "")
+    }
+    #[test]
+    fn staging_requires_confirmation_and_emits_one_refresh() {
+        let repo = setup();
+        let file = repo.path().join("src/main.rs");
+        fs::write(&file, "edit").unwrap();
+        let mut p = Panel::new(repo.path().into());
+        settle(&mut p);
+        for cancel in [KeyCode::Esc, KeyCode::Char('n')] {
+            key(&mut p, KeyCode::Char('s'));
+            assert!(p.modal());
+            let confirmation = screen(&mut p, 40);
+            for part in ["y确认", "暂存整文件", "分支main", "工作树", "src/main.rs"] {
+                assert!(confirmation.contains(part), "{confirmation}");
+            }
+            key(&mut p, KeyCode::Enter);
+            assert!(p.modal());
+            key(&mut p, cancel);
+            assert!(!p.modal() && !p.take_changed());
+            assert_eq!(p.badge(&file), Some([' ', 'M']));
+        }
+        for (action, badge) in [('s', ['M', ' ']), ('u', [' ', 'M'])] {
+            key(&mut p, KeyCode::Char(action));
+            screen(&mut p, 20);
+            key(&mut p, KeyCode::Char('y'));
+            assert!(matches!(p.action, Action::Confirm(_)));
+            screen(&mut p, 40);
+            key(&mut p, KeyCode::Char('y'));
+            assert!(p.modal());
+            key(&mut p, KeyCode::Char('r'));
+            settle(&mut p);
+            assert!(!p.modal());
+            assert!(p.take_changed(), "{:?}", p.notice);
+            assert!(!p.take_changed());
+            assert_eq!(p.badge(&file), Some(badge));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "edit");
+        }
+        key(&mut p, KeyCode::Char('s'));
+        screen(&mut p, 110);
+        fs::write(&file, "later change").unwrap();
+        key(&mut p, KeyCode::Char('y'));
+        settle(&mut p);
+        assert!(!p.take_changed());
+        assert_eq!(p.badge(&file), Some([' ', 'M']));
+        assert!(screen(&mut p, 110).contains("重新确认"));
     }
     #[test]
     fn rapid_selection_refresh_and_narrow_diff_keep_correct_layer() {

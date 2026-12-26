@@ -222,6 +222,9 @@ impl Center {
         center.request(Request::Scan);
         center
     }
+    pub(super) fn reload(&mut self) {
+        self.request(Request::Scan);
+    }
     fn request(&mut self, req: Request) {
         self.state = match &req {
             Request::Scan => State::Scanning,
@@ -300,7 +303,7 @@ impl Center {
         }
         self.note = None;
         match key.code {
-            KeyCode::Char('r') => self.request(Request::Scan),
+            KeyCode::Char('r') => self.reload(),
             _ if matches!(self.state, State::Scanning) => {}
             KeyCode::Tab | KeyCode::BackTab => self.focused = !self.focused,
             KeyCode::Enter if matches!(self.state, State::Ready) => {

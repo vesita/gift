@@ -1,6 +1,6 @@
 //! gift 终端工作台，按项目、任务或异常查看工作树。
 //!
-//! 所有状态从 gift-core 读取；TUI 不自己拼 Git 命令，也不自动刷新。
+//! Git 查询与索引操作由 gift-core 执行，索引变更后刷新关联视图。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,12 +9,15 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+mod blame;
 mod board;
 mod browser;
 mod center;
+mod compare;
 mod desk;
 mod finder;
 mod history;
+mod preflight;
 mod scm;
 mod session;
 use board::{Board, View};
@@ -1077,9 +1080,9 @@ fn render(frame: &mut Frame, app: &mut App) {
     let footer = Paragraph::new(footer_lines)
         .block(panel_block(
             if app.view == View::Tasks {
-                "V 跨仓变更  T 打开任务  F 搜全文  Ctrl+O 找文件  H 历史  G 变更  f 代码  4 阅读"
+                "K 提交前检查  V 跨仓变更  T 打开任务  F 搜全文  Ctrl+O 找文件  B 比较  H 历史  G 变更  f 代码"
             } else {
-                "G 变更  H 历史  f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出"
+                "G 变更  B 比较  H 历史  f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出"
             }
             .into(),
             &theme,
@@ -1206,7 +1209,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(22);
+        let height = area.height.min(24);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -1219,6 +1222,8 @@ fn render(frame: &mut Frame, app: &mut App) {
             Line::from("f 浏览代码   4 返回阅读   g 打开目录"),
             Line::from("G 查看变更   T 打开任务中可见的工作树"),
             Line::from("V 任务全部仓库变更   H 提交历史"),
+            Line::from("K 任务提交前检查   B 分支比较   L 源码逐行追溯"),
+            Line::from("单仓 Git 面板 s 暂存   u 取消暂存   y 确认"),
             Line::from("Ctrl+O 找文件   F 搜全文   Ctrl+G 跳行"),
             Line::from("S 保存阅读会话   R 恢复阅读会话"),
             Line::from("阅读时 1–6 切换标签   Ctrl+W 关闭标签"),
