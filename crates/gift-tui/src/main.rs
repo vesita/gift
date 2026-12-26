@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 mod board;
+mod browser;
+mod desk;
 use board::{Board, View};
 use gift_core::{
     Controller, GiftError, GiftResult, Ownership, ProjectStatus, WorktreeAddOptions, WorktreeInfo,
@@ -25,13 +27,21 @@ use ratatui::{DefaultTerminal, Frame};
 #[derive(Debug, Parser)]
 #[command(name = "gift-tui", version, about = "gift 项目与工作树终端界面")]
 struct Args {
+    /// 打开指定目录的代码浏览器，默认使用当前目录
+    #[arg(value_name = "DIR", conflicts_with = "root")]
+    directory: Option<PathBuf>,
+
+    /// 按 C 确认后将目录写入新文件，供 Shell 切换目录
+    #[arg(long, value_name = "FILE")]
+    cwd_file: Option<PathBuf>,
+
     /// 控制目录；默认从当前目录向上查找 .gift/projects.toml
     #[arg(long, value_name = "DIR")]
     root: Option<PathBuf>,
 
-    /// 启动时显示的视图
-    #[arg(long, value_enum, default_value_t = View::Projects)]
-    view: View,
+    /// 指定工作台视图，默认在控制目录打开工作台，在其他位置浏览代码
+    #[arg(long, value_enum)]
+    view: Option<View>,
 
     /// 图标风格；auto 读取 GIFT_TUI_ICONS=nerd
     #[arg(long, value_enum, default_value_t = IconChoice::Auto)]
@@ -841,63 +851,40 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> GiftResult<()> {
-    let theme = Theme::detect(args.icons, args.color);
-    let root = match args.root {
-        Some(root) => root,
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| GiftError::io(".", e))?;
-            find_root(&cwd).ok_or(GiftError::NotInitialized(cwd))?
-        }
-    };
+    let mut desk = desk::Desk::start(&args)?;
     let terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
-    let result = run_app(terminal, root, theme, args.view);
+    let result = run_app(terminal, &mut desk);
     ratatui::restore();
-    result.map(|_| ())
+    result?;
+    desk.finish(args.cwd_file.as_deref())
 }
 
-fn run_app(
-    mut terminal: DefaultTerminal,
-    root: PathBuf,
-    theme: Theme,
-    view: View,
-) -> GiftResult<DefaultTerminal> {
-    let mut app = App::new(root, theme);
-    app.view = view;
-    app.refresh();
+fn run_app(mut terminal: DefaultTerminal, desk: &mut desk::Desk) -> GiftResult<()> {
     let mut redraw = true;
     loop {
-        while let Ok(message) = app.rx.try_recv() {
-            app.apply(message);
-            redraw = true;
-        }
+        redraw |= desk.poll();
         if redraw {
             terminal
-                .draw(|frame| render(frame, &mut app))
+                .draw(|frame| desk.draw(frame))
                 .map_err(|e| GiftError::io("terminal", e))?;
             redraw = false;
         }
-        if !event::poll(Duration::from_millis(100)).map_err(|e| GiftError::io("terminal", e))? {
+        if desk.busy()
+            && !event::poll(Duration::from_millis(8)).map_err(|e| GiftError::io("terminal", e))?
+        {
             continue;
         }
         redraw = true;
         if let Event::Key(key) = event::read().map_err(|e| GiftError::io("terminal", e))?
-            && app.handle_key(key)
+            && desk.key(key)
         {
-            return Ok(terminal);
+            return Ok(());
         }
-        if let Some(launch) = app.launch.take() {
+        if let Some(launch) = desk.launch.take() {
             ratatui::restore();
             let outcome = launch.run();
             terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
-            match outcome {
-                Ok(()) => {
-                    app.message = Some(format!("已打开{}", launch.label));
-                }
-                Err(error) => {
-                    app.error = Some(format!("打开{}失败：{error}", launch.label));
-                }
-            }
-            app.refresh();
+            desk.returned(launch.label, outcome);
         }
     }
 }
@@ -1083,7 +1070,10 @@ fn render(frame: &mut Frame, app: &mut App) {
     }
     footer_lines.push(key_line);
     let footer = Paragraph::new(footer_lines)
-        .block(panel_block("gift".into(), &theme))
+        .block(panel_block(
+            "f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出".into(),
+            &theme,
+        ))
         .wrap(Wrap { trim: true });
     frame.render_widget(footer, footer_area);
 
@@ -1206,7 +1196,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(16);
+        let height = area.height.min(17);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -1216,6 +1206,8 @@ fn render(frame: &mut Frame, app: &mut App) {
             Line::from("1 项目   2 活动任务   3 需要关注"),
             Line::from("c  在任务视图检查同步、集成和移除阻碍"),
             Line::from("Enter  进入工作树列表，再按一次定位到项目"),
+            Line::from("f 浏览代码   4 返回阅读   g 打开目录"),
+            Line::from("Ctrl+P 切换工作树   C 选定目录退出"),
             Line::from("r  刷新"),
             Line::from("Tab  切换焦点"),
             Line::from("↑/↓ 或 j/k  选择"),

@@ -1593,28 +1593,32 @@ impl Controller {
     }
 
     pub fn project_status(&self, id: Option<&str>) -> GiftResult<Vec<ProjectStatus>> {
+        let mut rows = self.project_topology(id)?;
+        Self::probe_worktrees(rows.iter_mut().flat_map(|s| &mut s.worktrees));
+        Ok(rows)
+    }
+
+    /// 仅供目录导航，dirty 等状态字段未探测。
+    pub fn project_topology(&self, id: Option<&str>) -> GiftResult<Vec<ProjectStatus>> {
         let projects = match id {
             Some(id) => vec![self.project(id)?],
             None => self.projects()?,
         };
-        Ok(projects
-            .into_iter()
-            .map(|project| {
-                let summary = project.summary();
-                match self.worktrees_for(&project) {
-                    Ok(worktrees) => ProjectStatus {
-                        project: summary,
-                        worktrees,
-                        error: None,
-                    },
-                    Err(error) => ProjectStatus {
-                        project: summary,
-                        worktrees: Vec::new(),
-                        error: Some(error.to_string()),
-                    },
-                }
-            })
-            .collect())
+        Ok(parallel_map(&projects, |project| {
+            let summary = project.summary();
+            match self.worktree_topology(project) {
+                Ok(worktrees) => ProjectStatus {
+                    project: summary,
+                    worktrees,
+                    error: None,
+                },
+                Err(error) => ProjectStatus {
+                    project: summary,
+                    worktrees: Vec::new(),
+                    error: Some(error.to_string()),
+                },
+            }
+        }))
     }
 
     /// 只读诊断：检查控制目录、清单、项目仓库、工作树和锁文件。
@@ -1833,19 +1837,18 @@ impl Controller {
 
     fn worktrees_for(&self, project: &Project) -> GiftResult<Vec<WorktreeInfo>> {
         let mut worktrees = self.worktree_topology(project)?;
-        let targets: Vec<(usize, PathBuf)> = worktrees
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| !row.bare && row.path.exists())
-            .map(|(index, row)| (index, row.path.clone()))
-            .collect();
-        let results = parallel_map(&targets, |(_, path)| {
-            (worktree_status(path), operation_state(path))
-        });
-        for ((index, _), (status, operation)) in targets.into_iter().zip(results) {
-            Self::apply_worktree_status(&mut worktrees[index], status, operation);
-        }
+        Self::probe_worktrees(worktrees.iter_mut());
         Ok(worktrees)
+    }
+
+    fn probe_worktrees<'a>(trees: impl Iterator<Item = &'a mut WorktreeInfo>) {
+        let targets: Vec<_> = trees.filter(|row| !row.bare && row.path.exists()).collect();
+        let results = parallel_map(&targets, |row| {
+            (worktree_status(&row.path), operation_state(&row.path))
+        });
+        for (row, (status, operation)) in targets.into_iter().zip(results) {
+            Self::apply_worktree_status(row, status, operation);
+        }
     }
 
     /// 只读取工作树拓扑，不运行 `git status` 或检查操作状态。
