@@ -515,6 +515,16 @@ enum TaskCmd {
 
 #[derive(Debug, Subcommand)]
 enum WorktreeCmd {
+    /// 只读检查托管工作树的移除条件和任务关联
+    Candidates {
+        /// 仅检查指定项目
+        project: Option<String>,
+        /// 逐树统计普通文件占用，跳过符号链接并对硬链接去重
+        #[arg(long)]
+        size: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// 列出项目的工作树
     #[command(alias = "ls")]
     List {
@@ -1107,6 +1117,18 @@ fn run(cli: Cli) -> GiftResult<()> {
             let root = resolve_root(cli.root)?;
             let controller = Controller::open(&root)?;
             match command {
+                WorktreeCmd::Candidates {
+                    project,
+                    size,
+                    json,
+                } => {
+                    let candidates = controller.worktree_candidates(project.as_deref(), size)?;
+                    if json {
+                        return print_json(&candidates);
+                    }
+                    print_candidates(&candidates);
+                    Ok(())
+                }
                 WorktreeCmd::List { project, json } => {
                     let worktrees = controller.list_worktrees(&project)?;
                     if json {
@@ -1895,6 +1917,58 @@ fn print_statuses(statuses: &[ProjectStatus]) {
         }
         println!("  工作树:");
         print_worktrees(&status.worktrees, "    ");
+    }
+}
+
+fn print_candidates(rows: &[gift_core::controller::candidates::WorktreeCandidate]) {
+    use gift_core::controller::candidates::Decision;
+    if rows.is_empty() {
+        println!("没有托管工作树");
+        return;
+    }
+    println!("移除建议（仅基于本地引用，未执行删除）");
+    for row in rows {
+        let decision = match row.decision {
+            Decision::Blocked => "有阻碍",
+            Decision::Review => "需核对",
+            Decision::Candidate => "可考虑移除",
+        };
+        println!(
+            "{decision}  {}  {}  {}",
+            row.project,
+            row.branch.as_deref().unwrap_or("分离 HEAD"),
+            row.path.display()
+        );
+        let mut details = Vec::new();
+        if !row.active_tasks.is_empty() {
+            details.push(format!("活动任务 {}", row.active_tasks.join(", ")));
+        }
+        if !row.archived_tasks.is_empty() {
+            details.push(format!("归档任务 {}", row.archived_tasks.join(", ")));
+        }
+        if details.is_empty() {
+            details.push("无任务关联".to_owned());
+        }
+        details.push(format!(
+            "最后提交 {}",
+            row.last_commit_iso.as_deref().unwrap_or("未知")
+        ));
+        if let Some(bytes) = row.size_bytes {
+            let mut amount = bytes as f64;
+            let mut unit = "B";
+            for next in ["KiB", "MiB", "GiB", "TiB"] {
+                if amount < 1024.0 {
+                    break;
+                }
+                amount /= 1024.0;
+                unit = next;
+            }
+            details.push(format!("占用 {amount:.1} {unit}"));
+        }
+        if let Some(error) = &row.size_error {
+            details.push(format!("占用未知（{error}）"));
+        }
+        println!("  {}\n  {}", details.join(" · "), row.summary());
     }
 }
 

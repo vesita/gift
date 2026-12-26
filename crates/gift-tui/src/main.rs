@@ -1,4 +1,4 @@
-//! gift 的最小 TUI：查看项目与工作树，显式删除干净的工具管理工作树。
+//! gift 终端工作台，按项目、任务或异常查看工作树。
 //!
 //! 所有状态从 gift-core 读取；TUI 不自己拼 Git 命令，也不自动刷新。
 
@@ -9,6 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+mod board;
+use board::{Board, View};
 use gift_core::{
     Controller, GiftError, GiftResult, Ownership, ProjectStatus, WorktreeAddOptions, WorktreeInfo,
     find_root,
@@ -26,6 +28,10 @@ struct Args {
     /// 控制目录；默认从当前目录向上查找 .gift/projects.toml
     #[arg(long, value_name = "DIR")]
     root: Option<PathBuf>,
+
+    /// 启动时显示的视图
+    #[arg(long, value_enum, default_value_t = View::Projects)]
+    view: View,
 
     /// 图标风格；auto 读取 GIFT_TUI_ICONS=nerd
     #[arg(long, value_enum, default_value_t = IconChoice::Auto)]
@@ -337,7 +343,11 @@ impl Launch {
 }
 
 enum WorkerMsg {
-    Loaded(Result<Vec<ProjectStatus>, String>),
+    Reviewed(
+        u64,
+        Result<gift_core::controller::review::TaskReview, String>,
+    ),
+    Loaded(Result<(Vec<ProjectStatus>, Board), String>),
     Removed(Result<String, String>),
     Added(Result<String, String>),
 }
@@ -346,6 +356,8 @@ struct App {
     root: PathBuf,
     theme: Theme,
     statuses: Vec<ProjectStatus>,
+    board: Board,
+    view: View,
     project_state: ListState,
     worktree_state: ListState,
     focus: Focus,
@@ -358,6 +370,8 @@ struct App {
     filter: Option<String>,
     filter_input: Option<String>,
     help: bool,
+    review: Option<board::Review>,
+    review_id: u64,
     launch: Option<Launch>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -370,6 +384,8 @@ impl App {
             root,
             theme,
             statuses: Vec::new(),
+            board: Board::default(),
+            view: View::Projects,
             project_state: ListState::default(),
             worktree_state: ListState::default(),
             focus: Focus::Projects,
@@ -382,6 +398,8 @@ impl App {
             filter: None,
             filter_input: None,
             help: false,
+            review: None,
+            review_id: 0,
             launch: None,
             tx,
             rx,
@@ -398,7 +416,11 @@ impl App {
         let root = self.root.clone();
         thread::spawn(move || {
             let result = Controller::open(&root)
-                .and_then(|controller| controller.project_status(None))
+                .and_then(|controller| controller.workspace_snapshot())
+                .map(|(statuses, overview)| {
+                    let board = Board::new(&statuses, overview);
+                    (statuses, board)
+                })
                 .map_err(|error| error.to_string());
             let _ = tx.send(WorkerMsg::Loaded(result));
         });
@@ -406,28 +428,34 @@ impl App {
 
     fn apply(&mut self, message: WorkerMsg) {
         match message {
-            WorkerMsg::Loaded(Ok(statuses)) => {
-                let selected_project = self.selected_project().map(|row| row.project.id.clone());
-                let selected_worktree = self.selected_worktree().and_then(|row| row.branch.clone());
+            WorkerMsg::Reviewed(id, result) => {
+                if self.review_id == id && self.review.is_some() {
+                    self.review = Some(board::Review::Ready(result, 0));
+                }
+            }
+            WorkerMsg::Loaded(Ok((statuses, board))) => {
+                let selected_project = self.group_id().map(str::to_owned);
+                let selected_worktree = self.selected_worktree().map(|row| row.path.clone());
                 self.statuses = statuses;
+                self.board = board;
                 self.loading = false;
                 let project_index = selected_project
-                    .and_then(|id| self.statuses.iter().position(|row| row.project.id == id))
+                    .and_then(|id| {
+                        (0..self.group_count()).find(|&i| self.id_at(i) == Some(id.as_str()))
+                    })
                     .unwrap_or(0);
-                if self.statuses.is_empty() {
+                if self.group_count() == 0 {
                     self.project_state.select(None);
                     self.worktree_state.select(None);
                 } else {
-                    let project_index = project_index.min(self.statuses.len() - 1);
                     self.project_state.select(Some(project_index));
                     let worktree_index = selected_worktree
-                        .and_then(|branch| {
-                            self.visible_worktrees()
-                                .iter()
-                                .position(|row| row.branch.as_deref() == Some(branch.as_str()))
+                        .and_then(|path| {
+                            (0..self.row_count())
+                                .find(|&i| self.tree_at(i).is_some_and(|row| row.path == path))
                         })
                         .unwrap_or(0);
-                    let worktrees = self.visible_worktrees().len();
+                    let worktrees = self.row_count();
                     if worktrees == 0 {
                         self.worktree_state.select(None);
                     } else {
@@ -462,6 +490,9 @@ impl App {
     }
 
     fn selected_project(&self) -> Option<&ProjectStatus> {
+        if self.view != View::Projects {
+            return None;
+        }
         self.project_state
             .selected()
             .and_then(|index| self.statuses.get(index))
@@ -492,9 +523,7 @@ impl App {
     }
 
     fn selected_worktree(&self) -> Option<&WorktreeInfo> {
-        self.worktree_state
-            .selected()
-            .and_then(|index| self.visible_worktrees().get(index).copied())
+        self.tree_at(self.worktree_state.selected()?)
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -515,14 +544,14 @@ impl App {
     fn move_selection(&mut self, delta: isize) {
         match self.focus {
             Focus::Projects => {
-                let len = self.statuses.len();
+                let len = self.group_count();
                 if len == 0 {
                     return;
                 }
                 let current = self.project_state.selected().unwrap_or(0);
                 let next = step(current, delta, len);
                 self.project_state.select(Some(next));
-                let worktrees = self.visible_worktrees().len();
+                let worktrees = self.row_count();
                 if worktrees == 0 {
                     self.worktree_state.select(None);
                 } else {
@@ -530,7 +559,7 @@ impl App {
                 }
             }
             Focus::Worktrees => {
-                let len = self.visible_worktrees().len();
+                let len = self.row_count();
                 if len == 0 {
                     return;
                 }
@@ -672,6 +701,9 @@ impl App {
         if key.modifiers.contains(event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
+        if self.review.is_some() {
+            return self.review_key(key.code);
+        }
         if self.help {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('?') => self.help = false,
@@ -725,11 +757,15 @@ impl App {
             return false;
         }
         match key.code {
+            KeyCode::Char('1') => self.switch_view(View::Projects),
+            KeyCode::Char('2') => self.switch_view(View::Tasks),
+            KeyCode::Char('3') => self.switch_view(View::Attention),
+            KeyCode::Char('c') if self.view == View::Tasks => self.request_review(),
             KeyCode::Char('q') => return true,
             KeyCode::Esc => {
                 if self.filter.is_some() {
                     self.filter = None;
-                    let len = self.visible_worktrees().len();
+                    let len = self.row_count();
                     self.worktree_state
                         .select(if len == 0 { None } else { Some(0) });
                 } else {
@@ -737,20 +773,24 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.refresh(),
-            KeyCode::Tab => {
+            KeyCode::Enter if self.focus == Focus::Worktrees => self.go_to_project(),
+            KeyCode::Tab | KeyCode::Enter => {
                 self.focus = match self.focus {
                     Focus::Projects => Focus::Worktrees,
                     Focus::Worktrees => Focus::Projects,
                 };
                 if self.focus == Focus::Worktrees
                     && self.worktree_state.selected().is_none()
-                    && !self.visible_worktrees().is_empty()
+                    && self.row_count() > 0
                 {
                     self.worktree_state.select(Some(0));
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Char('d' | 'a') if self.view != View::Projects => {
+                self.message = Some("在工作树列表按 Enter 定位到项目后再操作".into());
+            }
             KeyCode::Char('d') => self.request_delete(),
             KeyCode::Char('a') => self.request_add(),
             KeyCode::Char('o') => self.request_launch(LaunchKind::Shell),
@@ -775,7 +815,7 @@ impl App {
             Some(trimmed.to_string())
         };
         self.focus = Focus::Worktrees;
-        let len = self.visible_worktrees().len();
+        let len = self.row_count();
         self.worktree_state
             .select(if len == 0 { None } else { Some(0) });
     }
@@ -810,7 +850,7 @@ fn run(args: Args) -> GiftResult<()> {
         }
     };
     let terminal = ratatui::try_init().map_err(|e| GiftError::io("terminal", e))?;
-    let result = run_app(terminal, root, theme);
+    let result = run_app(terminal, root, theme, args.view);
     ratatui::restore();
     result.map(|_| ())
 }
@@ -819,18 +859,28 @@ fn run_app(
     mut terminal: DefaultTerminal,
     root: PathBuf,
     theme: Theme,
+    view: View,
 ) -> GiftResult<DefaultTerminal> {
     let mut app = App::new(root, theme);
+    app.view = view;
     app.refresh();
+    let mut redraw = true;
     loop {
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .map_err(|e| GiftError::io("terminal", e))?;
         while let Ok(message) = app.rx.try_recv() {
             app.apply(message);
+            redraw = true;
         }
-        if event::poll(Duration::from_millis(100)).map_err(|e| GiftError::io("terminal", e))?
-            && let Event::Key(key) = event::read().map_err(|e| GiftError::io("terminal", e))?
+        if redraw {
+            terminal
+                .draw(|frame| render(frame, &mut app))
+                .map_err(|e| GiftError::io("terminal", e))?;
+            redraw = false;
+        }
+        if !event::poll(Duration::from_millis(100)).map_err(|e| GiftError::io("terminal", e))? {
+            continue;
+        }
+        redraw = true;
+        if let Event::Key(key) = event::read().map_err(|e| GiftError::io("terminal", e))?
             && app.handle_key(key)
         {
             return Ok(terminal);
@@ -857,7 +907,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     let [header_area, main, footer_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(5),
+        Constraint::Length(if frame.area().height < 18 { 3 } else { 5 }),
     ])
     .areas(frame.area());
     let [projects_area, worktrees_area] =
@@ -878,117 +928,139 @@ fn render(frame: &mut Frame, app: &mut App) {
         header_area,
     );
 
-    let project_title = if app.loading {
-        format!("项目 · {project_count} · 读取中…")
+    if let Some(review) = &app.review {
+        review.render(frame, main, &theme);
+    } else if app.view != View::Projects {
+        board::render_board(frame, app, main, &theme);
     } else {
-        format!("项目 · {project_count}")
-    };
-    let project_items: Vec<ListItem> = app
-        .statuses
-        .iter()
-        .map(|status| {
-            let ownership_style = match status.project.ownership {
-                Ownership::Managed => theme.accent_alt_style(),
-                Ownership::Adopted => theme.muted_style(),
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(theme.icons.project, theme.accent_style()),
-                Span::raw(" "),
-                Span::styled(
-                    status.project.id.clone(),
-                    theme.text_style().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    format!("[{}]", status.project.ownership.as_str()),
-                    ownership_style,
-                ),
-            ]))
-        })
-        .collect();
-    if project_items.is_empty() {
-        frame.render_widget(
-            empty_panel("项目", "还没有项目", "用 gift project add 导入", &theme),
-            projects_area,
-        );
-    } else {
-        let projects = List::new(project_items)
-            .block(panel_block(project_title, &theme))
-            .highlight_style(theme.selected_style(app.focus == Focus::Projects))
-            .highlight_symbol("> ");
-        frame.render_stateful_widget(projects, projects_area, &mut app.project_state);
-    }
-
-    let worktree_title = match app.selected_project() {
-        Some(status) if app.filter.is_some() => format!(
-            "工作树 · {} · 过滤: {}",
-            status.project.id,
-            app.filter.as_deref().unwrap_or("")
-        ),
-        Some(status) => format!("工作树 · {}", status.project.id),
-        None => "工作树".into(),
-    };
-    let (worktree_items, project_error) = {
-        let visible = app.visible_worktrees();
-        let items: Vec<ListItem> = visible
-            .iter()
-            .map(|row| ListItem::new(worktree_line(row, &theme)))
-            .collect();
-        let error = app
-            .selected_project()
-            .and_then(|status| status.error.clone());
-        (items, error)
-    };
-    if let Some(error) = &project_error {
-        frame.render_widget(
-            empty_panel("工作树", "项目状态读取失败", error, &theme),
-            worktree_list_area,
-        );
-    } else if worktree_items.is_empty() {
-        let hint = if app.selected_project().is_some() {
-            if app.filter.is_some() {
-                "按 Esc 清除过滤"
-            } else {
-                "用 gift worktree add 创建"
-            }
+        let project_title = if app.loading {
+            format!("项目 · {project_count} · 读取中…")
         } else {
-            "先在左侧选择项目"
+            format!("项目 · {project_count}")
         };
-        frame.render_widget(
-            empty_panel("工作树", "这个项目还没有工作树", hint, &theme),
-            worktree_list_area,
-        );
-    } else {
-        let worktrees = List::new(worktree_items)
-            .block(panel_block(worktree_title, &theme))
-            .highlight_style(theme.selected_style(app.focus == Focus::Worktrees))
-            .highlight_symbol("> ");
-        frame.render_stateful_widget(worktrees, worktree_list_area, &mut app.worktree_state);
-    }
-    render_details(frame, details_area, app, &theme);
+        let project_items: Vec<ListItem> = app
+            .statuses
+            .iter()
+            .map(|status| {
+                let ownership_style = match status.project.ownership {
+                    Ownership::Managed => theme.accent_alt_style(),
+                    Ownership::Adopted => theme.muted_style(),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(theme.icons.project, theme.accent_style()),
+                    Span::raw(" "),
+                    Span::styled(
+                        status.project.id.clone(),
+                        theme.text_style().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("[{}]", status.project.ownership.as_str()),
+                        ownership_style,
+                    ),
+                ]))
+            })
+            .collect();
+        if project_items.is_empty() {
+            frame.render_widget(
+                empty_panel("项目", "还没有项目", "用 gift project add 导入", &theme),
+                projects_area,
+            );
+        } else {
+            let projects = List::new(project_items)
+                .block(panel_block(project_title, &theme))
+                .highlight_style(theme.selected_style(app.focus == Focus::Projects))
+                .highlight_symbol("> ");
+            frame.render_stateful_widget(projects, projects_area, &mut app.project_state);
+        }
 
-    let key_line = Line::from(vec![
-        Span::styled("q", theme.accent_style()),
-        Span::raw(" 退出 "),
-        Span::styled("r", theme.accent_style()),
-        Span::raw(" 刷新 "),
-        Span::styled("Tab", theme.accent_style()),
-        Span::raw(" 焦点 "),
-        Span::styled("↑/↓", theme.accent_style()),
-        Span::raw(" 选择 "),
-        Span::styled("d", theme.accent_style()),
-        Span::raw(" 删除 "),
-        Span::styled("a", theme.accent_style()),
-        Span::raw(" 新建 "),
-        Span::styled("o", theme.accent_style()),
-        Span::raw(" shell "),
-        Span::styled("e", theme.accent_style()),
-        Span::raw(" 编辑器 "),
-        Span::styled("/", theme.accent_style()),
-        Span::raw(" 过滤 "),
-        Span::styled("?", theme.accent_style()),
-        Span::raw(" 帮助"),
-    ]);
+        let worktree_title = match app.selected_project() {
+            Some(status) if app.filter.is_some() => format!(
+                "工作树 · {} · 过滤: {}",
+                status.project.id,
+                app.filter.as_deref().unwrap_or("")
+            ),
+            Some(status) => format!("工作树 · {}", status.project.id),
+            None => "工作树".into(),
+        };
+        let (worktree_items, project_error) = {
+            let visible = app.visible_worktrees();
+            let items: Vec<ListItem> = visible
+                .iter()
+                .map(|row| ListItem::new(worktree_line(row, &theme)))
+                .collect();
+            let error = app
+                .selected_project()
+                .and_then(|status| status.error.clone());
+            (items, error)
+        };
+        if let Some(error) = &project_error {
+            frame.render_widget(
+                empty_panel("工作树", "项目状态读取失败", error, &theme),
+                worktree_list_area,
+            );
+        } else if worktree_items.is_empty() {
+            let hint = if app.selected_project().is_some() {
+                if app.filter.is_some() {
+                    "按 Esc 清除过滤"
+                } else {
+                    "用 gift worktree add 创建"
+                }
+            } else {
+                "先在左侧选择项目"
+            };
+            frame.render_widget(
+                empty_panel("工作树", "这个项目还没有工作树", hint, &theme),
+                worktree_list_area,
+            );
+        } else {
+            let worktrees = List::new(worktree_items)
+                .block(panel_block(worktree_title, &theme))
+                .highlight_style(theme.selected_style(app.focus == Focus::Worktrees))
+                .highlight_symbol("> ");
+            frame.render_stateful_widget(worktrees, worktree_list_area, &mut app.worktree_state);
+        }
+        render_details(frame, details_area, app, &theme);
+    }
+
+    let key_line = if app.review.is_some() {
+        Line::from("↑↓ 切换仓库  Esc 返回  q 退出")
+    } else if app.view == View::Tasks {
+        Line::from(if frame.area().width < 76 {
+            "c 检查  / 过滤  Tab 切换  ? 帮助  q 退"
+        } else {
+            "c 收尾检查  Tab 焦点  Enter 定位  / 过滤  o Shell  e 编辑器  r 刷新  ? 帮助  q 退出"
+        })
+    } else if frame.area().width < 76 {
+        Line::from("Tab 切换  / 过滤  r 刷新  ? 帮助  q 退")
+    } else if app.view != View::Projects {
+        Line::from(
+            "Tab 焦点  ↑↓ 选择  Enter 定位  / 过滤  o Shell  e 编辑器  r 刷新  ? 帮助  q 退出",
+        )
+    } else {
+        Line::from(vec![
+            Span::styled("q", theme.accent_style()),
+            Span::raw(" 退出 "),
+            Span::styled("r", theme.accent_style()),
+            Span::raw(" 刷新 "),
+            Span::styled("Tab", theme.accent_style()),
+            Span::raw(" 焦点 "),
+            Span::styled("↑/↓", theme.accent_style()),
+            Span::raw(" 选择 "),
+            Span::styled("d", theme.accent_style()),
+            Span::raw(" 删除 "),
+            Span::styled("a", theme.accent_style()),
+            Span::raw(" 新建 "),
+            Span::styled("o", theme.accent_style()),
+            Span::raw(" shell "),
+            Span::styled("e", theme.accent_style()),
+            Span::raw(" 编辑器 "),
+            Span::styled("/", theme.accent_style()),
+            Span::raw(" 过滤 "),
+            Span::styled("?", theme.accent_style()),
+            Span::raw(" 帮助"),
+        ])
+    };
     let mut footer_lines = Vec::new();
     if let Some(error) = &app.error {
         footer_lines.push(Line::from(vec![
@@ -1006,7 +1078,7 @@ fn render(frame: &mut Frame, app: &mut App) {
         footer_lines.push(Line::from(Span::styled("处理中…", theme.accent_style())));
     } else if app.loading {
         footer_lines.push(Line::from(Span::styled("读取中…", theme.accent_style())));
-    } else {
+    } else if footer_area.height > 3 {
         footer_lines.push(Line::from(""));
     }
     footer_lines.push(key_line);
@@ -1106,7 +1178,11 @@ fn render(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Clear, popup);
         let text = vec![
             Line::from(vec![
-                Span::raw("过滤分支或路径: "),
+                Span::raw(if app.view == View::Tasks {
+                    "过滤项目、分支或路径 "
+                } else {
+                    "过滤分支或路径 "
+                }),
                 Span::styled(format!("{input}▏"), theme.accent_style()),
             ]),
             Line::from(""),
@@ -1130,21 +1206,23 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(15);
+        let height = area.height.min(16);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
         frame.render_widget(Clear, popup);
         let text = vec![
             Line::from("q / Ctrl+C / Esc  退出"),
+            Line::from("1 项目   2 活动任务   3 需要关注"),
+            Line::from("c  在任务视图检查同步、集成和移除阻碍"),
+            Line::from("Enter  进入工作树列表，再按一次定位到项目"),
             Line::from("r  刷新"),
             Line::from("Tab  切换焦点"),
             Line::from("↑/↓ 或 j/k  选择"),
-            Line::from("a  新建分支工作树"),
-            Line::from("d  删除干净的工具管理工作树"),
+            Line::from("a / d  在项目视图新建或删除工作树"),
             Line::from("o  在选中工作树打开 shell"),
             Line::from("e  在选中工作树打开编辑器"),
-            Line::from("/  过滤当前项目的工作树"),
+            Line::from("/  过滤当前列表中的工作树"),
             Line::from("Esc  清除过滤"),
             Line::from("?  显示或关闭本帮助"),
         ];
@@ -1264,15 +1342,16 @@ fn header_line(
     worktrees: usize,
     dirty: usize,
 ) -> Line<'static> {
-    let mut spans = vec![
-        Span::styled(" gift ", theme.brand_style()),
+    let mut spans = vec![Span::styled(" gift ", theme.brand_style())];
+    spans.extend(app.tabs(theme));
+    spans.extend([
         Span::raw(" "),
         Span::styled(display_root(&app.root), theme.muted_style()),
         Span::styled(format!(" {} ", theme.separator), theme.muted_style()),
         Span::styled(format!("{projects} 项目"), theme.accent_style()),
         Span::styled(format!(" {} ", theme.separator), theme.muted_style()),
         Span::styled(format!("{worktrees} 工作树"), theme.accent_alt_style()),
-    ];
+    ]);
     if dirty > 0 {
         spans.push(Span::styled(
             format!(" {} ", theme.separator),
@@ -1415,6 +1494,157 @@ mod tests {
         app.project_state.select(Some(0));
         app.worktree_state.select(Some(0));
         app
+    }
+
+    #[test]
+    fn task_navigation_uses_project_and_branch_and_preserves_path_after_refresh() {
+        let mut app = app_with_data();
+        let mut other = app.statuses[0].clone();
+        other.project.id = "web".into();
+        let temp = std::env::temp_dir();
+        app.statuses[0].worktrees[0].path = temp.clone();
+        other.worktrees[0].path = std::env::current_dir().unwrap();
+        app.statuses.push(other);
+        let board = |statuses: &[ProjectStatus]| {
+            Board::new(
+                statuses,
+                gift_core::controller::views::Overview {
+                    active_tasks: vec![gift_core::TaskSummary {
+                        id: "login".into(),
+                        archived: false,
+                        description: None,
+                        worktrees: ["demo", "web"]
+                            .map(|p| gift_core::TaskWorktree {
+                                project: p.into(),
+                                branch: "feat/x".into(),
+                            })
+                            .into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        app.board = board(&app.statuses);
+        let key = |code| KeyEvent::new(code, event::KeyModifiers::NONE);
+        for c in "2/web".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.row_count(), 1);
+        assert_eq!(
+            app.selected_worktree().unwrap().path,
+            std::env::current_dir().unwrap()
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Down));
+        let mut statuses = app.statuses.clone();
+        statuses.reverse();
+        let updated = board(&statuses);
+        app.apply(WorkerMsg::Loaded(Ok((statuses, updated))));
+        assert_eq!(app.worktree_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.confirm.is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.view, View::Projects);
+        assert_eq!(app.group_id(), Some("web"));
+    }
+
+    #[test]
+    fn missing_task_rows_never_launch_and_appear_in_attention() {
+        let mut app = app_with_data();
+        app.board = Board::new(
+            &app.statuses,
+            gift_core::controller::views::Overview {
+                active_tasks: vec![gift_core::TaskSummary {
+                    id: "login".into(),
+                    archived: false,
+                    description: None,
+                    worktrees: vec![gift_core::TaskWorktree {
+                        project: "demo".into(),
+                        branch: "feat/missing".into(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        for view in [View::Tasks, View::Attention] {
+            app.switch_view(view);
+            assert_eq!(app.row_count(), 1);
+            app.request_launch(LaunchKind::Editor);
+            assert!(app.launch.is_none());
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), event::KeyModifiers::NONE));
+            assert!(app.add.is_none());
+            for (width, height) in [(40, 12), (110, 30)] {
+                let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+                term.draw(|f| render(f, &mut app)).unwrap();
+                let text: String = term
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(text.contains("feat/missing"));
+                assert!(text.replace(' ', "").contains("不可用"));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_review_keeps_full_ahead_count_after_repository_change() {
+        use gift_core::controller::review::{SyncStatus, TaskReview, WorktreeReview};
+        let mut app = app_with_data();
+        let reviews =
+            [("demo_frontend", 1), ("demo_deploy", 93)].map(|(project, ahead)| WorktreeReview {
+                project: project.into(),
+                branch: "feat/demo-release-check".into(),
+                sync: SyncStatus::Ahead { ahead },
+                integration: vec![],
+                removal_blockers: vec![],
+            });
+        app.review = Some(board::Review::Ready(
+            Ok(TaskReview {
+                check: gift_core::TaskCheck {
+                    task: gift_core::TaskSummary {
+                        id: "demo-release-check".into(),
+                        description: None,
+                        archived: false,
+                        worktrees: vec![],
+                    },
+                    ok: true,
+                    worktrees: vec![],
+                    warnings: vec![],
+                },
+                reviews: reviews.into(),
+            }),
+            0,
+        ));
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        term.draw(|f| render(f, &mut app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Down, event::KeyModifiers::NONE));
+        let frame = term.draw(|f| render(f, &mut app)).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("demo_deploy"));
+        assert!(
+            term.backend()
+                .buffer()
+                .content
+                .windows(2)
+                .any(|c| c[0].symbol() == "9" && c[1].symbol() == "3")
+        );
+        assert!(text.replace(' ', "").contains("领先上游93"), "{text}");
+    }
+
+    #[test]
+    fn closed_or_outdated_review_cannot_replace_new_request() {
+        let mut app = app_with_data();
+        app.review_id = 2;
+        app.review = Some(board::Review::Loading);
+        app.apply(WorkerMsg::Reviewed(1, Err("旧结果".into())));
+        assert!(matches!(app.review, Some(board::Review::Loading)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        app.apply(WorkerMsg::Reviewed(2, Err("已关闭".into())));
+        assert!(app.review.is_none());
     }
 
     #[test]

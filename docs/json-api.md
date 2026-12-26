@@ -46,6 +46,7 @@
 | `gift project list --json` | `ProjectSummary[]` |
 | `gift project show <id> --json` | `ProjectStatus[]` |
 | `gift worktree list <id> --json` | `WorktreeInfo[]` |
+| `gift worktree candidates [id] [--size] --json` | `WorktreeCandidate[]` |
 | `gift worktree add ... --json` | `WorktreeInfo` |
 | `gift worktree ensure ... --json` | `EnsureResult` |
 | `gift worktree remove ... --json` | `WorktreeInfo`（dry-run 也返回目标工作树） |
@@ -309,6 +310,18 @@
   - `sync` 取 `in_sync`、`ahead`、`behind`、`diverged`、`no_upstream` 或 `unknown`，非零差距附 `ahead` 或 `behind`。只读取本地引用。
   - `integration[]` 按 `target` 给出 `status`。`contained` 表示目标包含分支提交，`unconfirmed` 表示祖先关系未能证明集成（例如压缩合并），`unknown` 表示无法查询。空数组表示无法确定目标。
   - `removal_blockers[]` 可含 `missing`、`unmanaged`、`dirty`、`conflict`、`operation`、`locked`、`prunable`、`current_directory`、`unknown`。空数组仅表示未发现这些阻碍，删除时仍需重新校验。
+
+### 工作树清理建议
+
+`WorktreeCandidate` 包含 `project`、`path`、可空的 `branch`、`active_tasks[]`、`archived_tasks[]`。`last_commit_unix`（秒）与 `last_commit_iso`（ISO 8601）记录 HEAD 提交时间，无法查询时为 null。`sync`、`integration[]`、`removal_blockers[]` 沿用 `TaskReview` 的定义。所有判断均基于本地引用。
+
+| `decision` | 判据 |
+|---|---|
+| `blocked` | 有活动任务关联或存在移除阻碍 |
+| `candidate` | 无阻碍且无活动任务，提交时间可读，上游一致，目标非空且全部包含分支提交 |
+| `review` | 其余情况，需要人工核对 |
+
+`--size` 为每棵工作树单独返回 `size_bytes` 或 `size_error`。按普通文件已分配块统计，跳过符号链接，树内硬链接去重，遇到跨文件系统的条目报错。跨树共享的数据可能计入多棵树。
 
 ## 兼容性
 

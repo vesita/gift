@@ -75,6 +75,7 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 工作区上下文 | `gift --root <root> context --json` | `WorkspaceContext` |
 | 任务工作树路径 | `gift --root <root> jump <task> <project> --json` | `WorktreePath` |
 | 列出工作树 | `gift --root <root> worktree list <id> --json` | `WorktreeInfo[]` |
+| 只读评估工作树 | `gift --root <root> worktree candidates [id] [--size] --json` | `WorktreeCandidate[]`，`candidate` 仅供复核，删除需另行授权 |
 | 创建工作树 | `gift --root <root> worktree add <id> <branch> --json` | `WorktreeInfo` |
 | 幂等确保工作树 | `gift --root <root> worktree ensure <id> <branch> [--from <ref>] --json` | `EnsureResult` |
 | 删除工作树 | `gift --root <root> worktree remove <id> <branch> --json` | `WorktreeInfo` |

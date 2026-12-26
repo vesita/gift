@@ -4,6 +4,9 @@
 
 ### 新增
 
+- `gift-tui --view projects|tasks|attention` 支持按项目、活动任务和异常浏览，任务视图按 `c` 可查看逐仓收尾诊断。
+- `gift worktree candidates [项目] [--size]` 只读评估托管工作树的移除条件，可按需统计磁盘占用。
+
 - `overview [--group <组>]` 汇总异常和活动任务，`context --task <任务>` 查询任务工作树的实时上下文。
 - `task create --dry-run` 预览各项目的创建计划，`task check --full` 提供同步、集成与移除诊断。
 - `task discover` 默认隐藏已完整登记的候选，标记遗漏和多任务关联。需要全部候选的脚本请加 `--all`。

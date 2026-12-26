@@ -36,7 +36,15 @@ impl SyncStatus {
         if !row.exists || row.dirty.is_none() || row.error.is_some() {
             return Self::Unknown;
         }
-        match (&row.upstream, row.ahead, row.behind) {
+        Self::tracking(row.upstream.as_deref(), row.ahead, row.behind)
+    }
+
+    pub(super) fn tracking(
+        upstream: Option<&str>,
+        ahead: Option<usize>,
+        behind: Option<usize>,
+    ) -> Self {
+        match (upstream, ahead, behind) {
             (None, _, _) => Self::NoUpstream,
             (_, Some(0), Some(0)) => Self::InSync,
             (_, Some(ahead), Some(0)) => Self::Ahead { ahead },
@@ -72,7 +80,7 @@ pub enum IntegrationStatus {
     Unknown,
 }
 
-fn integration(project: &Project, branch: &str) -> Vec<Integration> {
+pub(super) fn integration(project: &Project, branch: &str) -> Vec<Integration> {
     let production = &project.default_branch;
     let targets = match &project.develop_branch {
         None => vec![production],
@@ -141,39 +149,48 @@ impl RemovalBlocker {
 
 impl WorktreeReview {
     pub fn summary(&self) -> String {
-        let mut parts = vec![self.sync.summary()];
-        if self.integration.is_empty() {
-            parts.push("集成目标未知".into());
-        }
-        for item in &self.integration {
-            let status = match item.status {
-                IntegrationStatus::Contained => "已包含分支提交",
-                IntegrationStatus::Unconfirmed => "集成未确认（可能已压缩合并）",
-                IntegrationStatus::Unknown => "集成状态未知",
-            };
-            parts.push(format!("{} {status}", item.target));
-        }
-        if !self.removal_blockers.is_empty() {
-            let reasons = self
-                .removal_blockers
-                .iter()
-                .map(RemovalBlocker::label)
-                .collect::<Vec<_>>()
-                .join("、");
-            parts.push(format!("移除阻碍：{reasons}"));
-        }
-        parts.join("；")
+        summary(&self.sync, &self.integration, &self.removal_blockers)
     }
 
     fn needs_attention(&self) -> bool {
-        self.sync != SyncStatus::InSync
-            || self.integration.is_empty()
-            || self
-                .integration
-                .iter()
-                .any(|i| i.status != IntegrationStatus::Contained)
-            || !self.removal_blockers.is_empty()
+        !confirmed(&self.sync, &self.integration) || !self.removal_blockers.is_empty()
     }
+}
+
+pub(super) fn confirmed(sync: &SyncStatus, targets: &[Integration]) -> bool {
+    *sync == SyncStatus::InSync
+        && !targets.is_empty()
+        && targets
+            .iter()
+            .all(|i| i.status == IntegrationStatus::Contained)
+}
+
+pub(super) fn summary(
+    sync: &SyncStatus,
+    targets: &[Integration],
+    blockers: &[RemovalBlocker],
+) -> String {
+    let mut parts = vec![sync.summary()];
+    if targets.is_empty() {
+        parts.push("集成目标未知".into());
+    }
+    for item in targets {
+        let status = match item.status {
+            IntegrationStatus::Contained => "已包含分支提交",
+            IntegrationStatus::Unconfirmed => "集成未确认（可能已压缩合并）",
+            IntegrationStatus::Unknown => "集成状态未知",
+        };
+        parts.push(format!("{} {status}", item.target));
+    }
+    if !blockers.is_empty() {
+        let reasons = blockers
+            .iter()
+            .map(RemovalBlocker::label)
+            .collect::<Vec<_>>()
+            .join("、");
+        parts.push(format!("移除阻碍：{reasons}"));
+    }
+    parts.join("；")
 }
 
 impl Controller {
@@ -217,41 +234,61 @@ impl Controller {
         let Ok(topology) = self.worktree_topology(project) else {
             return vec![Unknown];
         };
-        let Some(tree) = topology
-            .iter()
+        let Some(mut tree) = topology
+            .into_iter()
             .find(|t| t.branch.as_deref() == Some(&row.branch))
         else {
             return vec![Missing];
         };
-        let mut blockers = Vec::new();
-        if !row.exists {
-            blockers.push(Missing);
-        }
-        if !tree.managed || !row.managed {
-            blockers.push(Unmanaged);
-        }
-        if tree.locked {
-            blockers.push(Locked);
-        }
-        if tree.prunable {
-            blockers.push(Prunable);
-        }
-        if row.operation_in_progress {
-            blockers.push(Operation);
-        }
-        if row.conflicted > 0 {
-            blockers.push(Conflict);
-        }
-        if row.dirty == Some(true) {
-            blockers.push(Dirty);
-        }
-        let cwd = std::env::current_dir();
-        if cwd.as_ref().is_ok_and(|path| is_within(&tree.path, path)) {
-            blockers.push(CurrentDirectory);
-        }
-        if cwd.is_err() || row.dirty.is_none() || row.path.as_ref() != Some(&tree.path) {
-            blockers.push(Unknown);
-        }
-        blockers
+        tree.managed &= row.managed;
+        blockers(
+            &tree,
+            row.exists,
+            row.dirty,
+            row.conflicted,
+            row.operation_in_progress,
+            row.path.as_ref() != Some(&tree.path),
+        )
     }
+}
+
+pub(super) fn blockers(
+    tree: &super::WorktreeInfo,
+    exists: bool,
+    dirty: Option<bool>,
+    conflicted: usize,
+    operation: bool,
+    changed: bool,
+) -> Vec<RemovalBlocker> {
+    use RemovalBlocker::*;
+    let mut blockers = Vec::new();
+    if !exists {
+        blockers.push(Missing);
+    }
+    if !tree.managed {
+        blockers.push(Unmanaged);
+    }
+    if tree.locked {
+        blockers.push(Locked);
+    }
+    if tree.prunable {
+        blockers.push(Prunable);
+    }
+    if operation {
+        blockers.push(Operation);
+    }
+    if conflicted > 0 {
+        blockers.push(Conflict);
+    }
+    if dirty == Some(true) {
+        blockers.push(Dirty);
+    }
+    let cwd = std::env::current_dir();
+    if cwd.as_ref().is_ok_and(|path| is_within(&tree.path, path)) {
+        blockers.push(CurrentDirectory);
+    }
+    if cwd.is_err() || dirty.is_none() || changed {
+        blockers.push(Unknown);
+    }
+    blockers
 }
