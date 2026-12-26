@@ -2,7 +2,7 @@ use super::*;
 use gift_core::scm::{Change, Layer, Snapshot, patch, scan};
 use std::collections::HashMap;
 
-fn safe(text: &str) -> String {
+pub(super) fn safe(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control()
@@ -16,7 +16,7 @@ fn safe(text: &str) -> String {
     output
 }
 
-fn group(layer: Layer) -> &'static str {
+pub(super) fn group(layer: Layer) -> &'static str {
     match layer {
         Layer::Conflict => "冲突",
         Layer::Staged => "已暂存",
@@ -144,12 +144,9 @@ pub(super) struct Panel {
     dir: PathBuf,
     snapshot: Option<Snapshot>,
     selected: usize,
-    diff: Diff,
+    view: PatchView,
     focused: bool,
-    cursor: usize,
-    left: usize,
     page: usize,
-    columns: usize,
     error: Option<String>,
     tx: Sender<(u64, Request)>,
     rx: Receiver<Message>,
@@ -188,12 +185,9 @@ impl Panel {
             dir,
             snapshot: None,
             selected: 0,
-            diff: Diff::default(),
+            view: PatchView::default(),
             focused: false,
-            cursor: 0,
-            left: 0,
             page: 10,
-            columns: 50,
             error: None,
             tx,
             rx,
@@ -232,9 +226,7 @@ impl Panel {
         self.scanning = matches!(job, Request::Scan(_));
         self.pending = true;
         self.error = None;
-        self.diff = Diff::default();
-        self.cursor = 0;
-        self.left = 0;
+        self.view = PatchView::default();
         if self.tx.send((self.generation, job)).is_err() {
             self.failed("读取线程已退出".into());
         }
@@ -290,26 +282,19 @@ impl Panel {
                     self.snapshot = Some(snapshot);
                     self.select(pos);
                 }
-                Ok(Reply::Patched(diff)) => self.diff = diff,
+                Ok(Reply::Patched(diff)) => self.view.diff = diff,
             }
             return true;
         }
         false
     }
     fn move_by(&mut self, delta: isize) {
-        if self.focused {
-            self.cursor = self
-                .cursor
-                .saturating_add_signed(delta)
-                .min(self.diff.rows.len().saturating_sub(1));
-        } else {
-            let pos = self
-                .selected
-                .saturating_add_signed(delta)
-                .min(self.count().unwrap_or_default().saturating_sub(1));
-            if pos != self.selected {
-                self.select(pos);
-            }
+        let pos = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.count().unwrap_or_default().saturating_sub(1));
+        if pos != self.selected {
+            self.select(pos);
         }
     }
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<(PathBuf, usize)> {
@@ -320,29 +305,17 @@ impl Panel {
             KeyCode::Char('r') => self.reload(),
             _ if self.scanning || self.current().is_none() => {}
             KeyCode::Tab | KeyCode::BackTab => self.focused = !self.focused,
+            KeyCode::Char('[' | ']') if !self.view.diff.hunks.is_empty() => {
+                self.focused = true;
+                self.view.key(key.code);
+            }
+            code if self.focused && code != KeyCode::Enter => self.view.key(code),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::PageUp => self.move_by(-(self.page as isize)),
             KeyCode::PageDown => self.move_by(self.page as isize),
             KeyCode::Home => self.move_by(isize::MIN),
             KeyCode::End => self.move_by(isize::MAX),
-            KeyCode::Left | KeyCode::Char('h') if self.focused => {
-                self.left = self.left.saturating_sub(8);
-            }
-            KeyCode::Right | KeyCode::Char('l') if self.focused => {
-                self.left = (self.left + 8).min(self.diff.width.saturating_sub(self.columns));
-            }
-            KeyCode::Char('[' | ']') if !self.diff.hunks.is_empty() => {
-                let hunks = &self.diff.hunks;
-                let i = if key.code == KeyCode::Char(']') {
-                    hunks.partition_point(|&p| p <= self.cursor) % hunks.len()
-                } else {
-                    (hunks.partition_point(|&p| p < self.cursor) + hunks.len() - 1) % hunks.len()
-                };
-                self.focused = true;
-                self.cursor = hunks[i];
-                self.left = 0;
-            }
             KeyCode::Enter if !self.pending => {
                 let path = self.root()?.join(&self.current()?.path);
                 if path.symlink_metadata().is_ok_and(|m| m.is_file())
@@ -350,7 +323,7 @@ impl Panel {
                         .canonicalize()
                         .is_ok_and(|p| self.root().is_some_and(|root| p.starts_with(root)))
                 {
-                    return Some((path, self.diff.source(self.cursor)));
+                    return Some((path, self.view.line()));
                 }
                 self.error = Some("当前工作树没有可打开的普通文件".into());
             }
@@ -468,15 +441,19 @@ impl Panel {
         frame.render_widget(Paragraph::new(lines), inner);
     }
     fn preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let hunk = self.diff.hunks.partition_point(|&i| i <= self.cursor);
+        let hunk = self
+            .view
+            .diff
+            .hunks
+            .partition_point(|&i| i <= self.view.cursor);
         let name = self
             .current()
             .map(|c| safe(&c.path.to_string_lossy()))
             .unwrap_or_default();
-        let title = if self.diff.hunks.is_empty() {
+        let title = if self.view.diff.hunks.is_empty() {
             format!(" 差异 · {name} ")
         } else {
-            format!(" 差异 {hunk}/{} · {name} ", self.diff.hunks.len())
+            format!(" 差异 {hunk}/{} · {name} ", self.view.diff.hunks.len())
         };
         let block = panel_block(title, theme).border_style(if self.focused {
             theme.accent_style()
@@ -485,7 +462,7 @@ impl Panel {
         });
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        if self.diff.rows.is_empty() {
+        if self.view.diff.rows.is_empty() {
             let msg = self.error.as_deref().unwrap_or(if self.pending {
                 "读取中…"
             } else if self.current().is_none() {
@@ -496,6 +473,69 @@ impl Panel {
             frame.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }), inner);
             return;
         }
+        self.view.draw(frame, inner, theme, self.focused);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PatchView {
+    diff: Diff,
+    cursor: usize,
+    left: usize,
+    page: usize,
+    columns: usize,
+}
+impl PatchView {
+    pub(super) fn set(&mut self, text: &str) {
+        self.diff = Diff::parse(text);
+        self.cursor = 0;
+        self.left = 0;
+    }
+    pub(super) fn line(&self) -> usize {
+        self.diff.source(self.cursor)
+    }
+    fn move_by(&mut self, delta: isize) {
+        self.cursor = self
+            .cursor
+            .saturating_add_signed(delta)
+            .min(self.diff.rows.len().saturating_sub(1));
+    }
+    pub(super) fn key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
+            KeyCode::PageUp => self.move_by(-(self.page as isize)),
+            KeyCode::PageDown => self.move_by(self.page as isize),
+            KeyCode::Home => self.move_by(isize::MIN),
+            KeyCode::End => self.move_by(isize::MAX),
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.left = self.left.saturating_sub(8);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.left = (self.left + 8).min(self.diff.width.saturating_sub(self.columns));
+            }
+            KeyCode::Char('[' | ']') if !self.diff.hunks.is_empty() => {
+                let hunks = &self.diff.hunks;
+                let i = if code == KeyCode::Char(']') {
+                    hunks.partition_point(|&p| p <= self.cursor) % hunks.len()
+                } else {
+                    (hunks.partition_point(|&p| p < self.cursor) + hunks.len() - 1) % hunks.len()
+                };
+
+                self.cursor = hunks[i];
+                self.left = 0;
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, title: &str) {
+        let block = panel_block(safe(title), theme);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        self.draw(frame, inner, theme, true);
+    }
+    fn draw(&mut self, frame: &mut Frame, inner: Rect, theme: &Theme, focused: bool) {
+        self.page = usize::from(inner.height).max(1);
         let [gutter, code] =
             Layout::horizontal([Constraint::Length(7), Constraint::Min(1)]).areas(inner);
         self.columns = usize::from(code.width);
@@ -526,7 +566,7 @@ impl Panel {
             } else {
                 "     ".into()
             };
-            let selected = i == self.cursor && self.focused;
+            let selected = i == self.cursor && focused;
             nums.push(Line::styled(
                 format!("{}{n} ", if selected { ">" } else { " " }),
                 if selected {

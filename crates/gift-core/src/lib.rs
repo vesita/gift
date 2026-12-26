@@ -5,6 +5,7 @@
 pub mod controller;
 pub mod error;
 pub mod git;
+pub mod history;
 pub mod model;
 pub mod repo;
 pub mod scm;

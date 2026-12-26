@@ -4,13 +4,21 @@ use std::io::Write;
 
 const LIMIT: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Files,
+    Changes,
+    History { from_changes: bool },
+}
+
 struct Tab {
     slot: usize,
     anchor: PathBuf,
     label: String,
     browser: Browser,
     panel: Option<scm::Panel>,
-    git: bool,
+    history: Option<history::History>,
+    pane: Pane,
 }
 
 impl Tab {
@@ -21,7 +29,8 @@ impl Tab {
             label,
             browser: Browser::new(path),
             panel: None,
-            git: false,
+            history: None,
+            pane: Pane::Files,
         }
     }
     fn dir(&self) -> &Path {
@@ -31,7 +40,23 @@ impl Tab {
         if self.panel.is_none() {
             self.panel = Some(scm::Panel::new(self.dir().to_owned()));
         }
-        self.git = true;
+        self.pane = Pane::Changes;
+    }
+    fn toggle_history(&mut self) {
+        self.pane = match self.pane {
+            Pane::History { from_changes: true } => Pane::Changes,
+            Pane::History {
+                from_changes: false,
+            } => Pane::Files,
+            previous => {
+                if self.history.is_none() {
+                    self.history = Some(history::History::new(self.dir().to_owned()));
+                }
+                Pane::History {
+                    from_changes: previous == Pane::Changes,
+                }
+            }
+        };
     }
     fn caption(&self, width: usize) -> String {
         if width < 5 {
@@ -82,6 +107,8 @@ impl Tab {
 
 // 每个工作台持有自己的结果通道。切换根目录时一起丢弃，旧查询无法写入新工作台。
 pub(super) struct Desk {
+    center: Option<center::Center>,
+    reviewing: bool,
     theme: Theme,
     app: Option<App>,
     root: Option<PathBuf>,
@@ -132,6 +159,8 @@ impl Desk {
         let reading =
             args.view.is_none() && (args.directory.is_some() || root.as_ref() != Some(&cwd));
         let mut desk = Self {
+            center: None,
+            reviewing: false,
             theme: Theme::detect(args.icons, args.color),
             app: None,
             root,
@@ -209,6 +238,8 @@ impl Desk {
     fn discover(&mut self) {
         let root = find_root(&self.cwd);
         if root != self.root {
+            self.center = None;
+            self.reviewing = false;
             self.root = root;
             self.app = None;
             self.locating = None;
@@ -318,6 +349,11 @@ impl Desk {
     }
 
     pub(super) fn poll(&mut self) -> bool {
+        if self.reviewing
+            && let Some(center) = &mut self.center
+        {
+            return center.poll();
+        }
         let mut redraw = false;
         if let Some(rx) = &self.locating {
             match rx.try_recv() {
@@ -346,6 +382,9 @@ impl Desk {
             if let Some(panel) = &mut self.readers[0].panel {
                 redraw |= panel.poll();
             }
+            if let Some(history) = &mut self.readers[0].history {
+                redraw |= history.poll();
+            }
         }
         redraw
     }
@@ -365,27 +404,49 @@ impl Desk {
                     .to_string_lossy()
                     .into_owned();
             }
-            if tab.panel.as_ref().is_some_and(|p| {
-                p.root().is_none_or(|root| {
-                    !self.cwd.starts_with(root)
-                        || self
-                            .cwd
-                            .ancestors()
-                            .take_while(|d| *d != root)
-                            .any(|d| d.join(".git").exists())
-                })
-            }) {
+            let outside = |root: &Path| {
+                !self.cwd.starts_with(root)
+                    || self
+                        .cwd
+                        .ancestors()
+                        .take_while(|d| *d != root)
+                        .any(|d| d.join(".git").exists())
+            };
+            if tab
+                .history
+                .as_ref()
+                .is_some_and(|h| h.root().is_none_or(outside))
+            {
+                tab.history = None;
+                if matches!(tab.pane, Pane::History { .. }) {
+                    tab.pane = Pane::Files;
+                }
+            }
+            if tab
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.root().is_none_or(outside))
+            {
                 tab.panel = None;
-                tab.git = false;
+                tab.pane = Pane::Files;
             }
             self.discover();
         }
     }
 
     pub(super) fn busy(&self) -> bool {
+        if self.reviewing
+            && let Some(center) = &self.center
+        {
+            return center.busy();
+        }
         self.locating.is_some()
             || (self.reading
                 && (self.readers[0].browser.busy()
+                    || self.readers[0]
+                        .history
+                        .as_ref()
+                        .is_some_and(history::History::busy)
                     || self.readers[0].panel.as_ref().is_some_and(scm::Panel::busy)))
             || self.app.as_ref().is_some_and(|a| {
                 a.loading || a.pending || matches!(a.review, Some(board::Review::Loading))
@@ -487,6 +548,31 @@ impl Desk {
             return true;
         }
         self.note.clear();
+        if self.reviewing
+            && let Some(center) = &mut self.center
+        {
+            match key.code {
+                KeyCode::Char('q') => return true,
+                KeyCode::Esc | KeyCode::Char('V') => self.reviewing = false,
+                _ => {
+                    if let Some((root, file, line)) = center.key(key) {
+                        if file.starts_with(&root)
+                            && file.canonicalize().is_ok_and(|path| path == file)
+                            && self.open_tree(&root)
+                        {
+                            self.reviewing = false;
+                            let tab = &mut self.readers[0];
+                            tab.pane = Pane::Files;
+                            tab.browser.jump(file, line);
+                            self.note = "V 返回任务变更".into();
+                        } else {
+                            self.note = "无法定位文件，请按 r 刷新".into();
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if let Some(prompt) = self.prompt.take() {
             self.prompt_key(prompt, key.code);
             return false;
@@ -540,7 +626,7 @@ impl Desk {
                 }
                 return false;
             }
-            if self.readers[0].git || !self.readers[0].browser.editing_input() {
+            if self.readers[0].pane != Pane::Files || !self.readers[0].browser.editing_input() {
                 match key.code {
                     KeyCode::Char(c @ '1'..='6') => {
                         if let Some(i) = self
@@ -552,10 +638,22 @@ impl Desk {
                         }
                         return false;
                     }
+                    KeyCode::Char('V') => {
+                        if self.center.is_some() {
+                            self.reviewing = true;
+                        } else {
+                            self.notify("先在任务视图按 V 打开跨仓变更".into());
+                        }
+                        return false;
+                    }
+                    KeyCode::Char('H') => {
+                        self.readers[0].toggle_history();
+                        return false;
+                    }
                     KeyCode::Char('G') => {
                         let t = &mut self.readers[0];
-                        if t.git {
-                            t.git = false;
+                        if t.pane == Pane::Changes {
+                            t.pane = Pane::Files;
                         } else {
                             t.show_git();
                         }
@@ -564,13 +662,21 @@ impl Desk {
                     _ => {}
                 }
             }
-            if self.readers[0].git {
+            if self.readers[0].pane != Pane::Files {
                 match key.code {
                     KeyCode::Char('q') => return true,
                     KeyCode::Char('w') => self.workspace(View::Projects),
                     KeyCode::Char('g') => self.prompt = Some(Prompt::Path(String::new())),
                     KeyCode::Char('C') => return self.choose(self.cwd.clone()),
-                    KeyCode::Esc => self.readers[0].git = false,
+                    _ if matches!(self.readers[0].pane, Pane::History { .. }) => {
+                        let tab = &mut self.readers[0];
+                        if let Some(h) = &mut tab.history
+                            && h.key(key)
+                        {
+                            tab.toggle_history();
+                        }
+                    }
+                    KeyCode::Esc => self.readers[0].pane = Pane::Files,
                     _ => {
                         if let Some(panel) = &mut self.readers[0].panel
                             && let Some((file, line)) = panel.key(key)
@@ -581,7 +687,7 @@ impl Desk {
                             }) {
                                 let tab = &mut self.readers[0];
                                 tab.browser.jump(file, line);
-                                tab.git = false;
+                                tab.pane = Pane::Files;
                             } else {
                                 self.notify("文件已移动或路径含符号链接，请刷新".into());
                             }
@@ -622,7 +728,15 @@ impl Desk {
         } else if let Some(app) = &mut self.app {
             match key.code {
                 KeyCode::Char('T') if app.view == View::Tasks => self.open_task(),
-                KeyCode::Char('f' | 'C' | 'G') => {
+                KeyCode::Char('V') if app.view == View::Tasks => {
+                    if let Some(center) = app.task_center() {
+                        self.center = Some(center);
+                        self.reviewing = true;
+                    } else {
+                        app.message = Some("请先选择活动任务".into());
+                    }
+                }
+                KeyCode::Char('f' | 'C' | 'G' | 'H') => {
                     let Some(path) = app.selected_worktree().map(|t| t.path.clone()) else {
                         app.message = Some("请先选中工作树".into());
                         return false;
@@ -634,8 +748,12 @@ impl Desk {
                         let tab = &mut self.readers[0];
                         if key.code == KeyCode::Char('G') {
                             tab.show_git();
+                        } else if key.code == KeyCode::Char('H') {
+                            if !matches!(tab.pane, Pane::History { .. }) {
+                                tab.toggle_history();
+                            }
                         } else {
-                            tab.git = false;
+                            tab.pane = Pane::Files;
                         }
                     }
                 }
@@ -693,6 +811,9 @@ impl Desk {
             if let Some(panel) = &mut self.readers[0].panel {
                 panel.reload();
             }
+            if let Some(history) = &mut self.readers[0].history {
+                history.reload();
+            }
         }
         if let Some(app) = &mut self.app {
             app.refresh();
@@ -704,6 +825,19 @@ impl Desk {
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let theme = &self.theme;
+        if self.reviewing
+            && let Some(center) = &mut self.center
+        {
+            center.render(f, f.area(), theme);
+            if !self.note.is_empty() {
+                let area = f.area();
+                f.render_widget(
+                    Paragraph::new(self.note.as_str()).style(theme.warning_style()),
+                    Rect::new(0, area.height.saturating_sub(1), area.width, 1),
+                );
+            }
+            return;
+        }
         if self.reading {
             let [header, tabs, body, status] = Layout::vertical([
                 Constraint::Length(1),
@@ -721,10 +855,10 @@ impl Desk {
                 Paragraph::new(Line::from(vec![
                     Span::styled(" gift ", theme.brand_style()),
                     Span::styled(
-                        if self.readers[0].git {
-                            " G 源码  Ctrl+P 切换  w 工作台  "
-                        } else {
-                            " G 变更  Ctrl+P 切换  w 工作台  g 目录  "
+                        match self.readers[0].pane {
+                            Pane::Changes => " G 源码  H 历史  Ctrl+P 切换  w 工作台  ",
+                            Pane::History { .. } => " H 返回  G 变更  Ctrl+P 切换  w 工作台  ",
+                            Pane::Files => " G 变更  H 历史  Ctrl+P 切换  w 工作台  g 目录  ",
                         },
                         theme.accent_style(),
                     ),
@@ -751,12 +885,10 @@ impl Desk {
                 .collect::<Vec<_>>();
             f.render_widget(Paragraph::new(Line::from(spans)), tabs);
             let tab = &mut self.readers[0];
-            if tab.git
-                && let Some(panel) = &mut tab.panel
-            {
-                panel.render(f, body, theme);
-            } else {
-                tab.browser.render(f, body, theme, tab.panel.as_ref());
+            match (&tab.pane, &mut tab.panel, &mut tab.history) {
+                (Pane::Changes, Some(panel), _) => panel.render(f, body, theme),
+                (Pane::History { .. }, _, Some(history)) => history.render(f, body, theme),
+                (_, panel, _) => tab.browser.render(f, body, theme, panel.as_ref()),
             }
             let line = if self.note.is_empty() {
                 Line::from(vec![
@@ -896,10 +1028,7 @@ mod tests {
         assert_eq!(d.readers.len(), 6);
     }
 
-    #[test]
-    fn switcher_uses_topology_and_board_selects_nested_repo() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
+    fn workspace_with_projects(root: &Path) -> Controller {
         Controller::init(root).unwrap();
         let mut controller = Controller::open(root).unwrap();
         for name in ["alpha", "beta"] {
@@ -930,6 +1059,74 @@ mod tests {
                 .add_project(&repo, gift_core::ProjectOptions::default())
                 .unwrap();
         }
+        controller
+    }
+
+    fn screen(d: &mut Desk, width: u16) -> String {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 25)).unwrap();
+        let frame = term.draw(|f| d.draw(f)).unwrap();
+        frame.buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn review_includes_filtered_repositories_and_returns_to_exact_file() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut controller = workspace_with_projects(&root);
+        controller
+            .create_task(
+                "audit",
+                None,
+                vec!["alpha".into(), "beta".into()],
+                gift_core::FlowKind::Feature,
+            )
+            .unwrap();
+        for id in ["alpha", "beta"] {
+            let tree = controller.worktree_path(id, "feature/audit").unwrap();
+            fs::create_dir_all(tree.join("src")).unwrap();
+            fs::write(tree.join("src/change.rs"), format!("{id}_payload\n")).unwrap();
+        }
+        let mut d = start(&root);
+        d.workspace(View::Tasks);
+        wait(&mut d);
+        let a = d.app.as_mut().unwrap();
+        a.filter = Some("alpha".into());
+        assert_eq!(a.row_count(), 1);
+        press(&mut d, 'V');
+        wait(&mut d);
+        assert!(d.reviewing);
+        assert!(screen(&mut d, 112).contains("alpha_payload"));
+        press(&mut d, 'j');
+        wait(&mut d);
+        assert!(screen(&mut d, 112).contains("beta_payload"));
+        d.key(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
+        wait(&mut d);
+        assert!(!d.reviewing);
+        assert!(d.cwd.ends_with("beta/feature/audit/src"));
+        assert!(screen(&mut d, 40).contains("beta_payload"));
+        press(&mut d, 'H');
+        wait(&mut d);
+        assert!(screen(&mut d, 112).contains("initial"));
+        press(&mut d, 'H');
+        assert!(screen(&mut d, 112).contains("beta_payload"));
+        press(&mut d, 'V');
+        assert!(d.reviewing);
+        assert!(screen(&mut d, 112).contains("beta_payload"));
+        d.key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        assert!(d.reading && !d.reviewing);
+        press(&mut d, 'G');
+        wait(&mut d);
+        press(&mut d, 'H');
+        press(&mut d, 'H');
+        assert!(d.readers[0].pane == Pane::Changes);
+    }
+
+    #[test]
+    fn switcher_uses_topology_and_board_selects_nested_repo() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        workspace_with_projects(root);
         let mut d = start(&root.join("projects/beta/src"));
         d.key(KeyEvent::new(
             KeyCode::Char('p'),
@@ -984,7 +1181,7 @@ mod tests {
         d.key(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
         wait(&mut d);
         assert_eq!(d.cwd, root.join("alpha/src"));
-        assert!(!d.readers[0].git);
+        assert!(d.readers[0].pane == Pane::Files);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
         let frame = term.draw(|f| d.draw(f)).unwrap();
         let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
