@@ -76,6 +76,26 @@ impl Commit {
     pub fn parent_count(&self) -> usize {
         self.parents.split_ascii_whitespace().count()
     }
+    fn diff(&self) -> TreeDiff<'_> {
+        TreeDiff {
+            base: self.parents.split_ascii_whitespace().next(),
+            target: &self.oid,
+        }
+    }
+    pub fn files(&self, root: &Path) -> GiftResult<Vec<File>> {
+        self.diff().files(root)
+    }
+    pub fn patch(&self, root: &Path, file: &File) -> GiftResult<String> {
+        self.diff().patch(root, file)
+    }
+}
+
+pub(crate) struct TreeDiff<'a> {
+    pub base: Option<&'a str>,
+    pub target: &'a str,
+}
+
+impl TreeDiff<'_> {
     fn args(&self) -> Vec<&str> {
         let mut args = vec![
             "--literal-pathspecs",
@@ -90,13 +110,13 @@ impl Commit {
             "--find-renames",
             "--submodule=short",
         ];
-        if let Some(parent) = self.parents.split_ascii_whitespace().next() {
+        if let Some(parent) = self.base {
             args.push(parent);
         }
-        args.push(&self.oid);
+        args.push(self.target);
         args
     }
-    pub fn files(&self, root: &Path) -> GiftResult<Vec<File>> {
+    pub(crate) fn files(&self, root: &Path) -> GiftResult<Vec<File>> {
         let mut args = self.args();
         args.extend(["--name-status", "-z", "--"]);
         let data = git::raw_text(root, &args)?;
@@ -119,7 +139,7 @@ impl Commit {
         }
         Ok(files)
     }
-    pub fn patch(&self, root: &Path, file: &File) -> GiftResult<String> {
+    pub(crate) fn patch(&self, root: &Path, file: &File) -> GiftResult<String> {
         let mut args = self.args();
         args.extend(["--patch", "--unified=3", "--", file.path.as_str()]);
         if let Some(old) = &file.old_path {

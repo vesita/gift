@@ -102,6 +102,21 @@ pub fn run_ok(repo: &Path, args: &[&str]) -> GiftResult<Output> {
     Err(git_failure(repo, args, &output))
 }
 
+pub(crate) fn run_ok_local(repo: &Path, args: &[&str]) -> GiftResult<Output> {
+    let output = command(repo, args, false)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .output()
+        .map_err(|e| GiftError::io(repo, e))?;
+    if !output.status.success() {
+        return Err(git_failure(repo, args, &output));
+    }
+    Ok(output)
+}
+
 pub fn run_ok_readonly(repo: &Path, args: &[&str]) -> GiftResult<Output> {
     let output = run_readonly(repo, args)?;
     if output.status.success() {

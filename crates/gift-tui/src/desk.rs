@@ -1,6 +1,7 @@
 use super::*;
 use browser::{Action, Browser};
 use std::io::Write;
+mod tools;
 mod workspace;
 
 const LIMIT: usize = 6;
@@ -108,6 +109,8 @@ impl Tab {
 
 // 每个工作台持有自己的结果通道。切换根目录时一起丢弃，旧查询无法写入新工作台。
 pub(super) struct Desk {
+    tool: Option<tools::Tool>,
+    last_check: Option<preflight::Preflight>,
     finder: Option<finder::Finder>,
     last_finder: Option<finder::Finder>,
     pending_session: Option<workspace::Pending>,
@@ -164,6 +167,8 @@ impl Desk {
         let reading =
             args.view.is_none() && (args.directory.is_some() || root.as_ref() != Some(&cwd));
         let mut desk = Self {
+            tool: None,
+            last_check: None,
             finder: None,
             last_finder: None,
             pending_session: None,
@@ -246,6 +251,7 @@ impl Desk {
     fn discover(&mut self) {
         let root = find_root(&self.cwd);
         if root != self.root {
+            self.last_check = None;
             self.last_finder = None;
             self.center = None;
             self.reviewing = false;
@@ -358,6 +364,9 @@ impl Desk {
     }
 
     pub(super) fn poll(&mut self) -> bool {
+        if let Some(tool) = &mut self.tool {
+            return tool.poll();
+        }
         if let Some(finder) = &mut self.finder {
             return finder.poll();
         }
@@ -400,6 +409,9 @@ impl Desk {
             self.sync_dir();
             if let Some(panel) = &mut self.readers[0].panel {
                 redraw |= panel.poll();
+                if panel.take_changed() {
+                    self.index_changed();
+                }
             }
             if let Some(history) = &mut self.readers[0].history {
                 redraw |= history.poll();
@@ -454,6 +466,9 @@ impl Desk {
     }
 
     pub(super) fn busy(&self) -> bool {
+        if let Some(tool) = &self.tool {
+            return tool.busy();
+        }
         if let Some(finder) = &self.finder {
             return finder.busy();
         }
@@ -618,6 +633,14 @@ impl Desk {
         if key.kind != KeyEventKind::Press {
             return false;
         }
+        if self.reading
+            && self.readers[0].pane == Pane::Changes
+            && let Some(panel) = &mut self.readers[0].panel
+            && panel.modal()
+        {
+            panel.key(key);
+            return false;
+        }
         let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return true;
@@ -626,6 +649,9 @@ impl Desk {
             return false;
         }
         self.note.clear();
+        if let Some(tool) = self.tool.take() {
+            return self.tool_key(tool, key);
+        }
         if let Some(finder) = &mut self.finder {
             if key.code == KeyCode::Esc {
                 self.finder = None;
@@ -696,6 +722,10 @@ impl Desk {
             || !self.readers[0].browser.editing_input()
         {
             match key.code {
+                KeyCode::Char('B' | 'K' | 'L') if !ctrl => {
+                    self.open_tool(key.code);
+                    return false;
+                }
                 KeyCode::Char('b') if ctrl => {
                     self.finder = self.last_finder.take();
                     if self.finder.is_none() {
@@ -969,6 +999,10 @@ impl Desk {
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let theme = &self.theme;
+        if let Some(tool) = &mut self.tool {
+            tool.draw(f, theme);
+            return;
+        }
         if let Some(finder) = &mut self.finder {
             finder.render(f, f.area(), theme);
             return;
@@ -1004,9 +1038,9 @@ impl Desk {
                     Span::styled(" gift ", theme.brand_style()),
                     Span::styled(
                         match self.readers[0].pane {
-                            Pane::Changes => " G 源码  H 历史  Ctrl+P 切换  w 工作台  ",
+                            Pane::Changes => " G 源码  s 暂存  u 取消暂存  B 比较  H 历史  Ctrl+P 切换  w 工作台  ",
                             Pane::History { .. } => " H 返回  G 变更  Ctrl+P 切换  w 工作台  ",
-                            Pane::Files => " Ctrl+O 文件  F 全文  Ctrl+G 行  G 变更  H 历史  Ctrl+P 切换  w 工作台  S 保存  R 恢复  ",
+                            Pane::Files => " Ctrl+O 文件  F 全文  Ctrl+G 行  L 追溯  B 比较  G 变更  H 历史  Ctrl+P 切换  w 工作台  S 保存  R 恢复  ",
                         },
                         theme.accent_style(),
                     ),
@@ -1218,6 +1252,89 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 25)).unwrap();
         let frame = term.draw(|f| d.draw(f)).unwrap();
         frame.buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn task_preflight_roundtrip_changes_only_the_selected_index() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut c = workspace_with_projects(&root);
+        c.create_task(
+            "prepare",
+            None,
+            vec!["alpha".into(), "beta".into()],
+            gift_core::FlowKind::Feature,
+        )
+        .unwrap();
+        let alpha = c.worktree_path("alpha", "feature/prepare").unwrap();
+        let beta = c.worktree_path("beta", "feature/prepare").unwrap();
+        for p in [&alpha, &beta] {
+            fs::write(p.join("same.rs"), "local\nsecond\n").unwrap();
+        }
+        let staged =
+            |p: &Path| gift_core::git::raw_text(p, &["diff", "--cached", "--name-only"]).unwrap();
+        let mut d = start(&root);
+        d.workspace(View::Tasks);
+        wait(&mut d);
+        d.app.as_mut().unwrap().filter = Some("beta".into());
+        press(&mut d, 'K');
+        wait(&mut d);
+        let view = screen(&mut d, 110);
+        assert!(view.contains("alpha") && view.contains("beta"));
+        let enter = KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE);
+        d.key(enter);
+        wait(&mut d);
+        assert_eq!(d.cwd, alpha);
+        press(&mut d, 's');
+        assert!(d.readers[0].panel.as_ref().unwrap().modal());
+        for key in ['K', 'G', 'B', 'w', '2', 'q'] {
+            assert!(!press(&mut d, key));
+        }
+        assert!(d.tool.is_none() && d.reading);
+        press(&mut d, 'n');
+        wait(&mut d);
+        assert_eq!(staged(&alpha), "");
+        press(&mut d, 's');
+        screen(&mut d, 110);
+        press(&mut d, 'y');
+        wait(&mut d);
+        assert_eq!(staged(&alpha), "same.rs\n");
+        assert_eq!(staged(&beta), "");
+        press(&mut d, 'K');
+        wait(&mut d);
+        assert!(screen(&mut d, 110).replace(' ', "").contains("有暂存alpha"));
+        d.key(enter);
+        wait(&mut d);
+        press(&mut d, 'u');
+        screen(&mut d, 110);
+        press(&mut d, 'y');
+        wait(&mut d);
+        assert_eq!(staged(&alpha), "");
+        assert_eq!(
+            fs::read_to_string(alpha.join("same.rs")).unwrap(),
+            "local\nsecond\n"
+        );
+        press(&mut d, 'B');
+        wait(&mut d);
+        assert!(
+            screen(&mut d, 110)
+                .replace(' ', "")
+                .contains("两端直接比较")
+        );
+        press(&mut d, 'B');
+        assert!(d.readers[0].pane == Pane::Changes);
+        d.key(enter);
+        wait(&mut d);
+        press(&mut d, 'L');
+        wait(&mut d);
+        assert!(screen(&mut d, 40).replace(' ', "").contains("未提交"));
+        d.key(KeyEvent::new(KeyCode::End, event::KeyModifiers::NONE));
+        d.key(enter);
+        wait(&mut d);
+        assert_eq!(
+            d.readers[0].browser.source_position(),
+            Some((alpha.join("same.rs"), 2))
+        );
     }
 
     #[test]

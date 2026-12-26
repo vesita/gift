@@ -392,6 +392,25 @@ impl Browser {
     fn current(&self) -> Option<&Entry> {
         self.listing.entries.get(*self.visible.get(self.selected)?)
     }
+    pub(super) fn source_position(&self) -> Option<(PathBuf, usize)> {
+        let entry = self.current()?;
+        if self.busy() || entry.kind != Kind::File || self.code.as_ref()?.lines.is_empty() {
+            return None;
+        }
+        let visible = self.top..self.top.saturating_add(self.page.max(1));
+        let line = self
+            .mark
+            .filter(|n| visible.contains(n))
+            .or_else(|| {
+                self.search
+                    .lines
+                    .get(self.search.current)
+                    .copied()
+                    .filter(|n| visible.contains(n))
+            })
+            .unwrap_or(self.top);
+        Some((entry.path.clone(), line + 1))
+    }
     pub(super) fn poll(&mut self) -> bool {
         while self.busy() {
             let (generation, reply) = match self.reader.rx.try_recv() {

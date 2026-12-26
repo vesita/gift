@@ -164,6 +164,7 @@ impl Desk {
             Ok(Reply::Restored(tabs, total)) => {
                 self.readers = tabs;
                 self.center = None;
+                self.last_check = None;
                 self.last_finder = None;
                 self.activate(0);
                 self.notify(format!("已恢复 {}/{total} 个阅读标签", self.readers.len()));
