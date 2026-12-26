@@ -51,6 +51,17 @@ impl Controller {
             }
             None => self.project_status(None)?,
         };
+        self.summarize(statuses, group)
+    }
+
+    /// 同一轮 Git 查询供终端的三个视图共享。
+    pub fn workspace_snapshot(&self) -> GiftResult<(Vec<ProjectStatus>, Overview)> {
+        let statuses = self.project_status(None)?;
+        let overview = self.summarize(statuses.clone(), None)?;
+        Ok((statuses, overview))
+    }
+
+    fn summarize(&self, statuses: Vec<ProjectStatus>, group: Option<&str>) -> GiftResult<Overview> {
         let selected: BTreeMap<_, _> = statuses.iter().map(|s| (&s.project.id, s)).collect();
         let mut result = Overview {
             group: group.map(str::to_owned),

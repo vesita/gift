@@ -21,6 +21,7 @@ use crate::model::{
 };
 use crate::repo;
 
+pub mod candidates;
 pub mod planning;
 pub mod review;
 pub mod views;

@@ -179,6 +179,7 @@ gift [--root <控制目录>] task check <任务> [--full] [--json]
 gift [--root <控制目录>] task archive <任务> [--undo] [--json]
 gift [--root <控制目录>] task remove <任务> [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
+gift [--root <控制目录>] worktree candidates [项目] [--size] [--json]
 gift [--root <控制目录>] worktree add <项目> <分支> [--new] [--from <起点>] [--json]
 gift [--root <控制目录>] worktree ensure <项目> <分支> [--from <起点>] [--json]
 gift [--root <控制目录>] worktree remove <项目> <分支> [--force] [--dry-run] [--json]
@@ -325,23 +326,35 @@ gift task archive payment
 
 完整的分层、锁模型、状态查询、安全边界和迁移/克隆流程见 [架构与不变量](docs/architecture.md)。
 
+## 工作树清理建议
+
+`gift worktree candidates` 只读检查托管工作树，列出活动和归档任务关联、最后一次提交时间、上游差距、集成目标与移除阻碍。最后一次提交时间无法反映最近一次使用时间。`gift worktree candidates demo --size` 额外遍历指定项目的托管工作树，估算普通文件占用，可能耗时较长。共享文件会影响实际释放空间。
+
+候选仅供人工复核，详情见 [JSON 判据](docs/json-api.md#工作树清理建议)。移除前用 `gift worktree remove demo feat/login --dry-run` 再检查一次。
+
 ## TUI
 
 `gift-tui` 是独立的终端界面，使用 `ratatui` + `crossterm`，只负责渲染和事件；项目、工作树、锁和操作仍走 `gift-core`。
 
 ```bash
 gift-tui --root ~/workhub
+gift-tui --view tasks
+gift-tui --view attention
 ```
+
+按 `1` 查看项目，`2` 按活动任务查看跨仓工作树，`3` 按项目汇总需要关注的工作树和读取错误。切换视图复用同一轮查询。任务和关注视图中，左侧数字表示该项对应的行数，窄屏时列表上下排列。选中工作树按 Enter 可定位到项目视图，创建和删除仅在项目视图可用。
+
+任务视图按 `c` 在后台运行完整收尾检查，按上下键逐仓查看，Esc 返回。工作树检查通过时仍需核对同步和集成状态。
 
 键位：
 
 - `q`：退出；
 - `r`：刷新；
-- `Tab`：在项目列表和工作树列表之间切换焦点；
+- `Tab` 在两侧列表间切换焦点。
 - `↑/↓` 或 `j/k`：选择；
 - `d`：删除选中的干净工具管理工作树，按 `y` 确认、`n` 取消。
 - `a`：为当前项目新建分支工作树，输入分支名后按 Enter；Esc 取消。只创建新分支，不切换已有分支。
-- `/`：过滤当前项目的工作树（按分支名或路径）；Enter 应用，Esc 取消；
+- `/` 按分支名或路径过滤当前列表，任务视图也可按项目名匹配，Enter 应用，Esc 取消。
 - `Esc`：有过滤时清除过滤，否则退出；
 - `o`：在选中的工作树中打开 `$SHELL`；
 - `e`：在选中的工作树中打开 `$VISUAL` / `$EDITOR`（默认 `vi`）；
