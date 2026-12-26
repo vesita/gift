@@ -17,6 +17,8 @@
 
 ## 命令与 data 类型
 
+`gift tui` 是 Shell 函数提供的交互入口，目录交接协议见 [TUI 使用说明](../README.md#退出后切换-shell-目录)。自动化查询路径使用 `gift worktree path` 或 `gift jump`。
+
 | 命令 | data |
 |---|---|
 | `gift init <dir> --json` | `InitResult` |

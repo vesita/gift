@@ -14,6 +14,10 @@ path = "src/main.rs"
 gift-core = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
+rustix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

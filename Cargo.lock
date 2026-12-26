@@ -627,6 +627,8 @@ dependencies = [
  "clap",
  "gift-core",
  "ratatui",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

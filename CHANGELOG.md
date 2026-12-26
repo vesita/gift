@@ -4,6 +4,8 @@
 
 ### 新增
 
+- `gift-tui [目录]` 支持工作区外启动、向上识别控制目录、快速切换工作树、代码预览与文件内搜索。加载 Shell 函数后可用 `gift tui` 选定目录并切换调用方的工作目录。
+
 - `task diff` 分层统计跨仓变更，`task handoff` 生成 Markdown 或 JSON 交接报告。两者支持用 `--base 项目=本地分支` 临时指定比较范围。
 
 - `gift-tui --view projects|tasks|attention` 支持按项目、活动任务和异常浏览，任务视图按 `c` 可查看逐仓收尾诊断。

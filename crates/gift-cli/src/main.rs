@@ -1519,6 +1519,25 @@ fn print_shell_init(shell: Shell) -> GiftResult<()> {
         Shell::Bash | Shell::Zsh => {
             r#"gift() {
   case "${1:-}" in
+    tui)
+      shift
+      local tmp file dir='' rc=0
+      tmp="$(command mktemp -d "${TMPDIR:-/tmp}/gift-tui.XXXXXXXXXX")" || return $?
+      file="$tmp/cwd"
+      command gift-tui --cwd-file "$file" "$@" || rc=$?
+      if [[ $rc == 0 && ( -e "$file" || -L "$file" ) ]]; then
+        if [[ ! -f "$file" || -L "$file" ]] || IFS= read -r dir < "$file" || [[ $dir != /* || $dir == *$'\r'* ]]; then
+          rc=1
+        fi
+      fi
+      if ! command rm -f -- "$file" || ! command rmdir -- "$tmp"; then
+        [[ $rc != 0 ]] || rc=1
+      fi
+      if [[ $rc == 0 && -n "$dir" ]]; then
+        builtin cd -- "$dir" || rc=$?
+      fi
+      return "$rc"
+      ;;
     cd)
       shift
       local dir
@@ -1556,6 +1575,32 @@ fn print_shell_init(shell: Shell) -> GiftResult<()> {
         return $status
     end
     switch $argv[1]
+        case tui
+            set -l base /tmp
+            if set -q TMPDIR; and test -n "$TMPDIR"
+                set base "$TMPDIR"
+            end
+            set -l tmp (command mktemp -d "$base/gift-tui.XXXXXXXXXX" | string collect)
+            or return $status
+            set -l file "$tmp/cwd"
+            set -l dir ''
+            command gift-tui --cwd-file "$file" $argv[2..-1]
+            set -l rc $status
+            if test $rc -eq 0; and test -L "$file"
+                set rc 1
+            else if test $rc -eq 0; and test -e "$file"
+                if not test -f "$file"; or not read -z dir < "$file"; or not string match -rq '^/[^\r\n]*\z' -- "$dir"
+                    set rc 1
+                end
+            end
+            if not command rm -f -- "$file"; or not command rmdir -- "$tmp"
+                test $rc -ne 0; or set rc 1
+            end
+            if test $rc -eq 0; and test -n "$dir"
+                builtin cd -- "$dir"
+                return $status
+            end
+            return $rc
         case cd
             set -l dir (command gift worktree path $argv[2..-1])
             or return $status
