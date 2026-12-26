@@ -3,7 +3,7 @@
 //! 工作树、子模块、hooks、credential helper 与 LFS 的行为由用户自己的 Git 决定；
 //! 解析只用 `--porcelain` / `-z` 这类结构化输出。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -102,13 +102,41 @@ pub fn run_ok(repo: &Path, args: &[&str]) -> GiftResult<Output> {
     Err(git_failure(repo, args, &output))
 }
 
-pub(crate) fn run_ok_local(repo: &Path, args: &[&str]) -> GiftResult<Output> {
-    let output = command(repo, args, false)
-        .env("GIT_NO_LAZY_FETCH", "1")
+fn local_command(repo: &Path, args: &[&str]) -> Command {
+    let mut cmd = command(repo, args, false);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_GLOB_PATHSPECS")
         .env_remove("GIT_NOGLOB_PATHSPECS")
-        .env_remove("GIT_ICASE_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS");
+    cmd
+}
+
+pub(crate) fn local_input(repo: &Path, args: &[&str], input: &[u8]) -> GiftResult<Output> {
+    let mut child = local_command(repo, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GiftError::io(repo, e))?;
+    let mut stdin = child.stdin.take().expect("已请求 stdin 管道");
+    let (write, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let output = output.map_err(|e| GiftError::io(repo, e))?;
+    if !output.status.success() {
+        return Err(git_failure(repo, args, &output));
+    }
+    write
+        .map_err(|_| GiftError::Other("Git 输入线程异常退出，请核对仓库状态".into()))?
+        .map_err(|e| GiftError::io(repo, e))?;
+    Ok(output)
+}
+
+pub(crate) fn run_ok_local(repo: &Path, args: &[&str]) -> GiftResult<Output> {
+    let output = local_command(repo, args)
         .output()
         .map_err(|e| GiftError::io(repo, e))?;
     if !output.status.success() {

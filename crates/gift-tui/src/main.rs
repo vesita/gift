@@ -13,6 +13,7 @@ mod blame;
 mod board;
 mod browser;
 mod center;
+mod commit;
 mod compare;
 mod desk;
 mod finder;
@@ -1209,7 +1210,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(24);
+        let height = area.height.min(26);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -1224,6 +1225,8 @@ fn render(frame: &mut Frame, app: &mut App) {
             Line::from("V 任务全部仓库变更   H 提交历史"),
             Line::from("K 任务提交前检查   B 分支比较   L 源码逐行追溯"),
             Line::from("单仓 Git 面板 s 暂存   u 取消暂存   y 确认"),
+            Line::from("[ ] 选择块   a 暂存块   z 取消暂存块   M 本地提交"),
+            Line::from("I 文件历史   逐行追溯中按 H 查看所选提交"),
             Line::from("Ctrl+O 找文件   F 搜全文   Ctrl+G 跳行"),
             Line::from("S 保存阅读会话   R 恢复阅读会话"),
             Line::from("阅读时 1–6 切换标签   Ctrl+W 关闭标签"),

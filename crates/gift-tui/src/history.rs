@@ -1,5 +1,5 @@
 use super::*;
-use gift_core::history::{self, Commit, File};
+use gift_core::history::{self, Commit, File, Scope};
 use scm::{PatchView, safe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,7 +10,7 @@ enum Focus {
 }
 
 enum Request {
-    Log(PathBuf),
+    Log(Scope),
     Files(PathBuf, Commit),
     Patch(PathBuf, Commit, File),
 }
@@ -22,8 +22,8 @@ enum ResultView {
 impl Request {
     fn load(self) -> GiftResult<ResultView> {
         Ok(match self {
-            Self::Log(dir) => {
-                let (root, list) = history::recent(&dir)?;
+            Self::Log(scope) => {
+                let (root, list) = scope.load()?;
                 ResultView::Log(root, list)
             }
             Self::Files(root, c) => ResultView::Files(c.files(&root)?),
@@ -37,7 +37,7 @@ impl Request {
 }
 
 pub(super) struct History {
-    dir: PathBuf,
+    scope: Scope,
     root: Option<PathBuf>,
     commits: Vec<Commit>,
     commit: usize,
@@ -55,6 +55,15 @@ pub(super) struct History {
 
 impl History {
     pub(super) fn new(dir: PathBuf) -> Self {
+        Self::start(Scope::Recent(dir))
+    }
+    pub(super) fn for_file(file: PathBuf) -> Self {
+        Self::start(Scope::File(file))
+    }
+    pub(super) fn for_commit(dir: PathBuf, oid: String) -> Self {
+        Self::start(Scope::Commit(dir, oid))
+    }
+    fn start(scope: Scope) -> Self {
         let (tx, jobs) = mpsc::channel::<(u64, Request)>();
         let (results, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -66,7 +75,7 @@ impl History {
             }
         });
         let mut history = Self {
-            dir,
+            scope,
             root: None,
             commits: vec![],
             commit: 0,
@@ -91,14 +100,24 @@ impl History {
         self.pending.is_some()
     }
     pub(super) fn reload(&mut self) {
-        self.focus = Focus::Commits;
+        self.focus = self.outer();
         self.commits.clear();
         self.commit = 0;
         self.files.clear();
         self.file = 0;
-        self.request(Request::Log(
-            self.root.as_ref().unwrap_or(&self.dir).clone(),
-        ));
+        let scope = match (&self.scope, &self.root) {
+            (Scope::Recent(_), Some(root)) => Scope::Recent(root.clone()),
+            (Scope::Commit(_, oid), Some(root)) => Scope::Commit(root.clone(), oid.clone()),
+            _ => self.scope.clone(),
+        };
+        self.request(Request::Log(scope));
+    }
+    fn outer(&self) -> Focus {
+        if matches!(self.scope, Scope::Commit(..)) {
+            Focus::Files
+        } else {
+            Focus::Commits
+        }
     }
     fn request(&mut self, job: Request) {
         self.generation = self.generation.wrapping_add(1);
@@ -122,7 +141,12 @@ impl History {
         self.files.clear();
         self.file = 0;
         if let (Some(root), Some(c)) = (&self.root, self.commits.get(i)) {
-            self.request(Request::Files(root.clone(), c.clone()));
+            if let Some(file) = c.followed_file() {
+                self.files.push(file.clone());
+                self.select_file(0);
+            } else {
+                self.request(Request::Files(root.clone(), c.clone()));
+            }
         }
     }
     fn select_file(&mut self, i: usize) {
@@ -171,17 +195,22 @@ impl History {
         match key.code {
             KeyCode::Esc | KeyCode::BackTab => {
                 self.focus = match self.focus {
-                    Focus::Commits => return key.code == KeyCode::Esc,
-                    Focus::Files => Focus::Commits,
-                    Focus::Patch => Focus::Files,
+                    focus if focus == self.outer() => return key.code == KeyCode::Esc,
+                    Focus::Patch if !matches!(self.scope, Scope::File(_)) => Focus::Files,
+                    _ => Focus::Commits,
                 }
             }
             KeyCode::Char('r') => self.reload(),
             KeyCode::Enter | KeyCode::Tab => {
                 self.focus = match self.focus {
+                    Focus::Commits
+                        if matches!(self.scope, Scope::File(_)) && !self.files.is_empty() =>
+                    {
+                        Focus::Patch
+                    }
                     Focus::Commits if !self.commits.is_empty() => Focus::Files,
                     Focus::Files if !self.files.is_empty() => Focus::Patch,
-                    Focus::Patch if key.code == KeyCode::Tab => Focus::Commits,
+                    Focus::Patch if key.code == KeyCode::Tab => self.outer(),
                     f => f,
                 }
             }
@@ -248,8 +277,13 @@ impl History {
         let areas = if body.width >= 76 {
             let [side, patch] =
                 Layout::horizontal([Constraint::Percentage(38), Constraint::Min(1)]).areas(body);
-            let [log, files] =
-                Layout::vertical([Constraint::Percentage(55), Constraint::Min(1)]).areas(side);
+            let [log, files] = match self.scope {
+                Scope::Recent(_) => {
+                    Layout::vertical([Constraint::Percentage(55), Constraint::Min(1)]).areas(side)
+                }
+                Scope::File(_) => [side, Rect::default()],
+                Scope::Commit(..) => [Rect::default(), side],
+            };
             [log, files, patch]
         } else {
             let mut parts = [Rect::default(); 3];
@@ -264,7 +298,13 @@ impl History {
                 Focus::Commits,
                 self.commit,
                 self.commits.len(),
-                format!("提交历史 · 最近 {} 条以内", history::RECENT),
+                match &self.scope {
+                    Scope::File(file) => format!(
+                        "文件历史 · {}",
+                        safe(&file.file_name().unwrap_or_default().to_string_lossy())
+                    ),
+                    _ => format!("提交历史 · 最近 {} 条以内", history::RECENT),
+                },
             ),
             (
                 files,
@@ -286,10 +326,14 @@ impl History {
             let inner = block.inner(area);
             frame.render_widget(block, area);
             if len == 0 {
-                let message = if self.pending == Some(focus) {
+                let message = if self.pending == Some(focus)
+                    || self.pending == Some(Focus::Commits) && self.outer() == Focus::Files
+                {
                     "读取中…"
                 } else if self.error.is_some() || self.pending == Some(Focus::Commits) {
                     ""
+                } else if focus == Focus::Commits && matches!(self.scope, Scope::File(_)) {
+                    "当前分支没有该文件的提交记录"
                 } else if focus == Focus::Commits {
                     "尚无提交"
                 } else {
@@ -351,7 +395,7 @@ impl History {
         }
         let hint_line = if let Some(e) = &self.error {
             Line::styled(e.as_str(), theme.warning_style())
-        } else if body.width < 76 {
+        } else if body.width < 76 || !matches!(self.scope, Scope::Recent(_)) {
             Line::raw("Enter 下一层  Esc 返回  [ ] 块  r 刷新")
         } else {
             Line::raw(" ↑↓ 选择  Enter/Tab 提交→文件→差异  [ ] 变更块  Esc 返回  r 刷新")
@@ -394,6 +438,62 @@ mod tests {
         view.key(KeyEvent::new(key, event::KeyModifiers::NONE))
     }
 
+    #[test]
+    fn file_and_exact_commit_keep_scope_on_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(dir.join("before"), "first_patch\n").unwrap();
+        fs::write(dir.join("unrelated"), "other_patch\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "origin"]);
+        let oid = run(&["rev-parse", "HEAD"]);
+        run(&["mv", "before", "after"]);
+        run(&["commit", "-m", "rename"]);
+        let mut history = History::for_file(dir.join("after"));
+        wait(&mut history);
+        assert!(screen(&mut history, 110).contains("renametoafter"));
+        press(&mut history, KeyCode::Char('r'));
+        wait(&mut history);
+        assert!(screen(&mut history, 40).contains("文件历史"));
+        press(&mut history, KeyCode::End);
+        wait(&mut history);
+        press(&mut history, KeyCode::Enter);
+        let text = screen(&mut history, 40);
+        assert!(
+            text.contains("+first_patch") && !text.contains("other_patch"),
+            "{text}"
+        );
+        assert!(!press(&mut history, KeyCode::Esc));
+        assert!(press(&mut history, KeyCode::Esc));
+        let mut detail = History::for_commit(dir, oid);
+        wait(&mut detail);
+        press(&mut detail, KeyCode::Char('r'));
+        wait(&mut detail);
+        let text = screen(&mut detail, 40);
+        assert!(
+            text.contains("unrelated") && text.contains("before"),
+            "{text}"
+        );
+        press(&mut detail, KeyCode::Down);
+        wait(&mut detail);
+        assert!(screen(&mut detail, 110).contains("+other_patch"));
+        assert!(press(&mut detail, KeyCode::Esc));
+    }
     #[test]
     fn rapid_selection_keeps_correct_commit_and_esc_returns_one_level() {
         let tmp = tempfile::tempdir().unwrap();
