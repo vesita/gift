@@ -7,6 +7,7 @@ pub mod error;
 pub mod git;
 pub mod model;
 pub mod repo;
+pub mod scm;
 
 pub use controller::{Controller, Project, find_root};
 pub use error::{GiftError, GiftResult};

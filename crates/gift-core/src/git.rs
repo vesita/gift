@@ -3,6 +3,7 @@
 //! 工作树、子模块、hooks、credential helper 与 LFS 的行为由用户自己的 Git 决定；
 //! 解析只用 `--porcelain` / `-z` 这类结构化输出。
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -50,6 +51,47 @@ pub fn run_readonly(repo: &Path, args: &[&str]) -> GiftResult<Output> {
     command(repo, args, true)
         .output()
         .map_err(|e| GiftError::io(repo, e))
+}
+
+/// 对补丁只消费限定前缀，同时排空诊断管道，防止子进程因管道写满而阻塞。
+pub(crate) fn readonly_prefix(repo: &Path, args: &[&str], limit: usize) -> GiftResult<Vec<u8>> {
+    let mut child = command(repo, args, true)
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GiftError::io(repo, e))?;
+    let stdout = child.stdout.take().expect("已请求 stdout 管道");
+    let mut stderr = child.stderr.take().expect("已请求 stderr 管道");
+    let mut output = Vec::new();
+    let mut error = Vec::new();
+    let (read, status) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = stderr.by_ref().take(8192).read_to_end(&mut error);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
+        let read = stdout.take(limit as u64).read_to_end(&mut output);
+        if read.is_err() || output.len() == limit {
+            let _ = child.kill();
+        }
+        (read, child.wait())
+    });
+    read.map_err(|e| GiftError::io(repo, e))?;
+    let status = status.map_err(|e| GiftError::io(repo, e))?;
+    if !status.success() && output.len() < limit {
+        return Err(git_failure(
+            repo,
+            args,
+            &Output {
+                status,
+                stdout: output,
+                stderr: error,
+            },
+        ));
+    }
+    Ok(output)
 }
 
 pub fn run_ok(repo: &Path, args: &[&str]) -> GiftResult<Output> {

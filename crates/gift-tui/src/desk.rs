@@ -2,13 +2,91 @@ use super::*;
 use browser::{Action, Browser};
 use std::io::Write;
 
+const LIMIT: usize = 6;
+
+struct Tab {
+    slot: usize,
+    anchor: PathBuf,
+    label: String,
+    browser: Browser,
+    panel: Option<scm::Panel>,
+    git: bool,
+}
+
+impl Tab {
+    fn new(slot: usize, path: PathBuf, label: String) -> Self {
+        Self {
+            slot,
+            anchor: path.clone(),
+            label,
+            browser: Browser::new(path),
+            panel: None,
+            git: false,
+        }
+    }
+    fn dir(&self) -> &Path {
+        self.browser.dir()
+    }
+    fn show_git(&mut self) {
+        if self.panel.is_none() {
+            self.panel = Some(scm::Panel::new(self.dir().to_owned()));
+        }
+        self.git = true;
+    }
+    fn caption(&self, width: usize) -> String {
+        if width < 5 {
+            return format!("{} ", self.slot);
+        }
+        let title = self.title();
+        if Line::from(title.as_str()).width() <= width {
+            return title;
+        }
+        let mut text = format!(" {} ", self.slot);
+        let label = title
+            .split_once(&text)
+            .map_or(title.as_str(), |(_, s)| s)
+            .trim_end();
+        let mut end = String::new();
+        for c in label.chars().rev() {
+            if Line::from(end.as_str()).width() >= width.saturating_sub(5) / 3 {
+                break;
+            }
+            end.insert(0, c);
+        }
+        let room = width.saturating_sub(Line::from(end.as_str()).width() + 1);
+        for c in label.chars() {
+            if Line::from(text.as_str()).width() + Span::raw(c.to_string()).width() > room {
+                break;
+            }
+            text.push(c);
+        }
+        format!("{text}…{end}")
+    }
+    fn title(&self) -> String {
+        let mut title = format!(" {} {}", self.slot, self.label);
+        if let Some(panel) = &self.panel {
+            if let Some(branch) = panel.branch() {
+                if let Some((project, _)) = self.label.split_once('@') {
+                    title = format!(" {} {project}", self.slot);
+                }
+                title.push_str(&format!("@{branch}"));
+            }
+            if let Some(count) = panel.count() {
+                title.push_str(&format!(" ·{count}"));
+            }
+        }
+        title.push(' ');
+        title.replace(char::is_control, "�")
+    }
+}
+
 // 每个工作台持有自己的结果通道。切换根目录时一起丢弃，旧查询无法写入新工作台。
 pub(super) struct Desk {
     theme: Theme,
     app: Option<App>,
     root: Option<PathBuf>,
     cwd: PathBuf,
-    readers: Vec<Browser>,
+    readers: Vec<Tab>,
     reading: bool,
     locate: bool,
     prompt: Option<Prompt>,
@@ -70,7 +148,7 @@ impl Desk {
             launch: None,
         };
         if reading {
-            desk.readers.push(Browser::new(desk.cwd.clone()));
+            desk.open(&desk.cwd.clone());
         } else {
             desk.workspace(args.view.unwrap_or(View::Projects));
         }
@@ -140,24 +218,93 @@ impl Desk {
         }
     }
 
-    fn open(&mut self, path: &Path) {
+    fn activate(&mut self, i: usize) {
+        let tab = self.readers.remove(i);
+        self.cwd = tab.dir().to_owned();
+        self.readers.insert(0, tab);
+        self.reading = true;
+        self.discover();
+    }
+
+    fn label(&self, path: &Path) -> String {
+        for s in self
+            .app
+            .iter()
+            .flat_map(|a| &a.statuses)
+            .chain(&self.targets)
+        {
+            if let Some(t) = s.worktrees.iter().find(|t| t.path == path) {
+                return format!("{}@{}", s.project.id, t.branch.as_deref().unwrap_or("HEAD"));
+            }
+        }
+        path.file_name()
+            .map_or_else(|| safe(path), |s| s.to_string_lossy().into_owned())
+    }
+
+    fn open(&mut self, path: &Path) -> bool {
         let path = match directory(path) {
             Ok(p) => p,
             Err(e) => {
                 self.notify(e.to_string());
-                return;
+                return false;
             }
         };
         if let Some(i) = self.readers.iter().position(|b| b.dir() == path) {
-            let reader = self.readers.remove(i);
-            self.readers.insert(0, reader);
+            self.activate(i);
         } else {
-            self.readers.truncate(5);
-            self.readers.insert(0, Browser::new(path.clone()));
+            self.readers.truncate(LIMIT - 1);
+            let slot = (1..=LIMIT)
+                .find(|&n| self.readers.iter().all(|t| t.slot != n))
+                .unwrap_or(LIMIT);
+            let label = self.label(&path);
+            self.readers.insert(0, Tab::new(slot, path, label));
+            self.activate(0);
         }
-        self.reading = true;
-        self.cwd = path;
-        self.discover();
+        true
+    }
+
+    fn open_tree(&mut self, path: &Path) -> bool {
+        if let Some(i) = self
+            .readers
+            .iter()
+            .position(|b| b.anchor == path && b.dir().is_dir())
+        {
+            self.activate(i);
+            true
+        } else {
+            self.open(path)
+        }
+    }
+
+    fn open_task(&mut self) {
+        let Some(a) = &self.app else {
+            return;
+        };
+        let total = a.row_count();
+        let first = a.worktree_state.selected().unwrap_or(0);
+        let paths = (first..total)
+            .chain(0..first)
+            .filter_map(|i| a.tree_at(i))
+            .filter(|t| !t.bare && t.path.is_dir())
+            .take(LIMIT)
+            .map(|t| t.path.clone())
+            .collect::<Vec<_>>();
+        let mut opened = 0;
+        let mut first_slot = None;
+        let tabs = paths.iter().map(|p| self.label(p)).collect::<Vec<_>>();
+        for (path, label) in paths.into_iter().zip(tabs) {
+            if self.open_tree(&path) {
+                self.readers[0].label = label;
+                first_slot.get_or_insert(self.readers[0].slot);
+                opened += 1;
+            }
+        }
+        if let Some(i) = self.readers.iter().position(|t| Some(t.slot) == first_slot) {
+            self.activate(i);
+        }
+        self.notify(format!(
+            "已打开 {opened}/{total} 个任务工作树 · 数字切换 · G 查看变更"
+        ));
     }
 
     fn notify(&mut self, s: String) {
@@ -194,8 +341,11 @@ impl Desk {
             self.select_current();
         }
         if self.reading {
-            redraw |= self.readers[0].poll();
+            redraw |= self.readers[0].browser.poll();
             self.sync_dir();
+            if let Some(panel) = &mut self.readers[0].panel {
+                redraw |= panel.poll();
+            }
         }
         redraw
     }
@@ -203,13 +353,40 @@ impl Desk {
     fn sync_dir(&mut self) {
         if self.cwd != self.readers[0].dir() {
             self.cwd = self.readers[0].dir().to_owned();
+            let tab = &mut self.readers[0];
+            if !self.cwd.starts_with(&tab.anchor)
+                || self.cwd.join(".git").exists() && self.cwd != tab.anchor
+            {
+                tab.anchor = self.cwd.clone();
+                tab.label = self
+                    .cwd
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            if tab.panel.as_ref().is_some_and(|p| {
+                p.root().is_none_or(|root| {
+                    !self.cwd.starts_with(root)
+                        || self
+                            .cwd
+                            .ancestors()
+                            .take_while(|d| *d != root)
+                            .any(|d| d.join(".git").exists())
+                })
+            }) {
+                tab.panel = None;
+                tab.git = false;
+            }
             self.discover();
         }
     }
 
     pub(super) fn busy(&self) -> bool {
         self.locating.is_some()
-            || (self.reading && self.readers[0].busy())
+            || (self.reading
+                && (self.readers[0].browser.busy()
+                    || self.readers[0].panel.as_ref().is_some_and(scm::Panel::busy)))
             || self.app.as_ref().is_some_and(|a| {
                 a.loading || a.pending || matches!(a.review, Some(board::Review::Loading))
             })
@@ -224,7 +401,7 @@ impl Desk {
             }
         };
         for b in &self.readers {
-            add(format!("最近  {}", safe(b.dir())), b.dir());
+            add(format!("最近 {} {}", b.title(), safe(b.dir())), b.dir());
         }
         let targets = self
             .app
@@ -257,13 +434,15 @@ impl Desk {
         match key {
             KeyCode::Esc => return,
             KeyCode::Enter => {
-                let path = if let Some(i) = idx {
+                if let Some(i) = idx {
                     let Some((_, path)) = self.choices(text).into_iter().nth(*i) else {
                         self.prompt = Some(prompt);
                         return;
                     };
-                    path
-                } else if (text == "~" || text.starts_with("~/"))
+                    self.open_tree(&path);
+                    return;
+                }
+                let path = if (text == "~" || text.starts_with("~/"))
                     && let Some(home) = std::env::var_os("HOME")
                 {
                     PathBuf::from(home).join(text.trim_start_matches('~').trim_start_matches('/'))
@@ -343,16 +522,81 @@ impl Desk {
             return false;
         }
         if ctrl && key.code == KeyCode::Char('t') {
-            if let Some(b) = self.readers.get(usize::from(self.reading)) {
-                let p = b.dir().to_owned();
-                self.open(&p);
+            let i = usize::from(self.reading);
+            if i < self.readers.len() {
+                self.activate(i);
             } else {
                 self.notify("按 Ctrl+P 选择工作树或 g 打开目录".into());
             }
             return false;
         }
         if self.reading {
-            let action = self.readers[0].key(key);
+            if ctrl && key.code == KeyCode::Char('w') {
+                if self.readers.len() > 1 {
+                    self.readers.remove(0);
+                    self.activate(0);
+                } else {
+                    self.notify("仅剩一个标签，按 q 退出".into());
+                }
+                return false;
+            }
+            if self.readers[0].git || !self.readers[0].browser.editing_input() {
+                match key.code {
+                    KeyCode::Char(c @ '1'..='6') => {
+                        if let Some(i) = self
+                            .readers
+                            .iter()
+                            .position(|t| t.slot == c as usize - '0' as usize)
+                        {
+                            self.activate(i);
+                        }
+                        return false;
+                    }
+                    KeyCode::Char('G') => {
+                        let t = &mut self.readers[0];
+                        if t.git {
+                            t.git = false;
+                        } else {
+                            t.show_git();
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            if self.readers[0].git {
+                match key.code {
+                    KeyCode::Char('q') => return true,
+                    KeyCode::Char('w') => self.workspace(View::Projects),
+                    KeyCode::Char('g') => self.prompt = Some(Prompt::Path(String::new())),
+                    KeyCode::Char('C') => return self.choose(self.cwd.clone()),
+                    KeyCode::Esc => self.readers[0].git = false,
+                    _ => {
+                        if let Some(panel) = &mut self.readers[0].panel
+                            && let Some((file, line)) = panel.key(key)
+                        {
+                            if panel.root().is_some_and(|root| {
+                                file.starts_with(root)
+                                    && file.canonicalize().is_ok_and(|p| p == file)
+                            }) {
+                                let tab = &mut self.readers[0];
+                                tab.browser.jump(file, line);
+                                tab.git = false;
+                            } else {
+                                self.notify("文件已移动或路径含符号链接，请刷新".into());
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            if key.code == KeyCode::Char('r')
+                && !self.readers[0].browser.editing_input()
+                && let Some(panel) = &mut self.readers[0].panel
+            {
+                panel.reload();
+            }
+            let action = self.readers[0].browser.key(key);
             self.sync_dir();
             match action {
                 Action::None => {}
@@ -377,7 +621,8 @@ impl Desk {
             }
         } else if let Some(app) = &mut self.app {
             match key.code {
-                KeyCode::Char('f' | 'C') => {
+                KeyCode::Char('T') if app.view == View::Tasks => self.open_task(),
+                KeyCode::Char('f' | 'C' | 'G') => {
                     let Some(path) = app.selected_worktree().map(|t| t.path.clone()) else {
                         app.message = Some("请先选中工作树".into());
                         return false;
@@ -385,9 +630,22 @@ impl Desk {
                     if key.code == KeyCode::Char('C') {
                         return self.choose(path);
                     }
-                    self.open(&path);
+                    if self.open_tree(&path) {
+                        let tab = &mut self.readers[0];
+                        if key.code == KeyCode::Char('G') {
+                            tab.show_git();
+                        } else {
+                            tab.git = false;
+                        }
+                    }
                 }
-                KeyCode::Char('4') => self.open(&self.cwd.clone()),
+                KeyCode::Char('4') => {
+                    if self.readers.is_empty() {
+                        self.open(&self.cwd.clone());
+                    } else {
+                        self.activate(0);
+                    }
+                }
                 KeyCode::Char('g') => self.prompt = Some(Prompt::Path(String::new())),
                 _ => {
                     let quit = app.handle_key(key);
@@ -431,7 +689,10 @@ impl Desk {
 
     pub(super) fn returned(&mut self, label: &str, result: std::io::Result<()>) {
         if self.reading {
-            self.readers[0].reload();
+            self.readers[0].browser.reload();
+            if let Some(panel) = &mut self.readers[0].panel {
+                panel.reload();
+            }
         }
         if let Some(app) = &mut self.app {
             app.refresh();
@@ -444,7 +705,8 @@ impl Desk {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let theme = &self.theme;
         if self.reading {
-            let [header, body, status] = Layout::vertical([
+            let [header, tabs, body, status] = Layout::vertical([
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
                 Constraint::Length(1),
@@ -458,12 +720,44 @@ impl Desk {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" gift ", theme.brand_style()),
-                    Span::styled(" w 工作台  Ctrl+P 切换  g 目录  ", theme.accent_style()),
+                    Span::styled(
+                        if self.readers[0].git {
+                            " G 源码  Ctrl+P 切换  w 工作台  "
+                        } else {
+                            " G 变更  Ctrl+P 切换  w 工作台  g 目录  "
+                        },
+                        theme.accent_style(),
+                    ),
                     Span::styled(root, theme.muted_style()),
                 ])),
                 header,
             );
-            self.readers[0].render(f, body, theme);
+            let mut order = self.readers.iter().collect::<Vec<_>>();
+            order.sort_by_key(|t| t.slot);
+            let active = self.readers[0].slot;
+            let width = tabs.width as usize / order.len();
+            let spans = order
+                .iter()
+                .map(|t| {
+                    Span::styled(
+                        t.caption(width),
+                        if t.slot == active {
+                            theme.selected_style(true)
+                        } else {
+                            theme.muted_style()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(Line::from(spans)), tabs);
+            let tab = &mut self.readers[0];
+            if tab.git
+                && let Some(panel) = &mut tab.panel
+            {
+                panel.render(f, body, theme);
+            } else {
+                tab.browser.render(f, body, theme, tab.panel.as_ref());
+            }
             let line = if self.note.is_empty() {
                 Line::from(vec![
                     Span::styled(
@@ -654,6 +948,56 @@ mod tests {
         assert_eq!(a.selected_worktree().unwrap().dirty, Some(false));
         press(&mut d, '4');
         assert!(d.cwd.ends_with("beta/src"));
+    }
+
+    #[test]
+    fn git_tabs_keep_separate_results_and_jump_into_hidden_source() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut d = start(&root);
+        for name in ["alpha", "beta"] {
+            let repo = root.join(name);
+            fs::create_dir_all(repo.join("src")).unwrap();
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(["init", "-b", name])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            fs::write(repo.join("src/.hidden"), format!("{name}_only\n")).unwrap();
+            d.open(&repo);
+            press(&mut d, 'G');
+        }
+        for (key, name) in [('2', "alpha"), ('3', "beta"), ('2', "alpha")] {
+            press(&mut d, key);
+            wait(&mut d);
+            assert_eq!(d.readers[0].panel.as_ref().unwrap().branch(), Some(name));
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+            let frame = term.draw(|f| d.draw(f)).unwrap();
+            let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains(&format!("+{name}_only")), "{text}");
+        }
+        d.key(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
+        wait(&mut d);
+        assert_eq!(d.cwd, root.join("alpha/src"));
+        assert!(!d.readers[0].git);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        let frame = term.draw(|f| d.draw(f)).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("alpha_only") && text.contains("1>"), "{text}");
+        press(&mut d, 'G');
+        assert_eq!(d.readers[0].panel.as_ref().unwrap().count(), Some(1));
+        d.key(KeyEvent::new(
+            KeyCode::Char('w'),
+            event::KeyModifiers::CONTROL,
+        ));
+        assert_eq!(d.cwd, root.join("beta"));
+        assert_eq!(d.readers.len(), 2);
+        assert!(root.join("alpha/src/.hidden").exists());
     }
 
     #[test]
