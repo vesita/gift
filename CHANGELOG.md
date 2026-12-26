@@ -4,6 +4,8 @@
 
 ### 新增
 
+- `task diff` 分层统计跨仓变更，`task handoff` 生成 Markdown 或 JSON 交接报告。两者支持用 `--base 项目=本地分支` 临时指定比较范围。
+
 - `gift-tui --view projects|tasks|attention` 支持按项目、活动任务和异常浏览，任务视图按 `c` 可查看逐仓收尾诊断。
 - `gift worktree candidates [项目] [--size]` 只读评估托管工作树的移除条件，可按需统计磁盘占用。
 

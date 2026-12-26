@@ -175,6 +175,8 @@ gift [--root <控制目录>] task attach <任务> <项目> --branch <分支> [--
 gift [--root <控制目录>] task list [--json]
 gift [--root <控制目录>] task show <任务> [--json]
 gift [--root <控制目录>] task status [任务] [--json]
+gift [--root <控制目录>] task diff <任务> [--base 项目=本地分支]... [--stat | --json]
+gift [--root <控制目录>] task handoff <任务> [--base 项目=本地分支]... [--json]
 gift [--root <控制目录>] task check <任务> [--full] [--json]
 gift [--root <控制目录>] task archive <任务> [--undo] [--json]
 gift [--root <控制目录>] task remove <任务> [--json]
@@ -230,6 +232,21 @@ gift context --task login --json
 `gift task check <任务>` 检查任务中所有工作树是否存在、是否 managed、是否有未提交改动、冲突文件或进行中的 Git 操作。通过时退出码为 `0`，未通过时仍输出完整结果但退出码为 `1`，便于 CI 和 Agent 收尾前判断。
 
 `gift task check <任务> --full` 额外列出本地记录的上游差距、目标分支是否包含当前提交和移除阻碍。退出码仍只表示工作树检查结果。压缩合并可能无法通过祖先关系确认，移除前请另行运行 `worktree remove --dry-run`。
+
+## 查看跨仓变更和交接任务
+
+```bash
+gift task diff login --stat
+gift task diff login --base api=dev
+gift task handoff login --base api=dev
+gift task handoff login --json
+```
+
+`diff` 逐仓展示提交标题和文件增删行数，`--stat` 只看汇总。已提交部分从参考分支和任务分支的唯一共同基点算到 HEAD。暂存、未暂存和未跟踪分别列出，同一文件可出现在多层。已合入参考分支的历史改动可能不再出现在报告里。
+
+默认沿用任务上下文的参考分支。候选集成分支领先时请核对比较范围。可用 `--base api=dev --base web=develop` 单独指定各项目的本地参考分支，仅影响本次比较，集成诊断仍按项目配置执行。
+
+`handoff` 输出可复制的 Markdown 摘要，包含工作树路径、上游和集成状态、每仓最近 3 条分支提交及每层前 5 个文件。对外分享前请检查本地路径、文件名和提交标题。两条命令都支持 [JSON 报告](docs/json-api.md#任务变更与交接)。部分仓库无法统计时仍输出其余结果，退出码为 1。
 
 ## 项目组与跨仓库任务
 

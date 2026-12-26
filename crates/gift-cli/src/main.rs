@@ -1,5 +1,6 @@
 //! gift 命令行：只做参数组装与展示，所有项目/工作树语义在 gift-core。
 
+mod report;
 mod selfcmd;
 
 use std::path::PathBuf;
@@ -488,6 +489,16 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 按项目列出分支提交、暂存、未暂存和未跟踪变更
+    Diff {
+        #[command(flatten)]
+        options: report::Options,
+        /// 仅输出各层统计，省略文件清单和提交标题
+        #[arg(long, conflicts_with = "json")]
+        stat: bool,
+    },
+    /// 生成任务交接摘要，含变更、工作树路径、上游和集成诊断
+    Handoff(report::Options),
     /// 检查任务工作树是否具备收尾条件
     Check {
         id: String,
@@ -1057,6 +1068,8 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
+                TaskCmd::Diff { options, stat } => report::diff(&controller, options, stat),
+                TaskCmd::Handoff(options) => report::handoff(&controller, options),
                 TaskCmd::Check { id, full, json } => {
                     let check = if full {
                         let review = controller.review_task(&id)?;
