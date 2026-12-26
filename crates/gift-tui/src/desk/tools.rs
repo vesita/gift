@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) enum Tool {
+    Log(Box<history::History>, Option<blame::Blame>),
+    Commit(Box<commit::Editor>),
     Compare(compare::Compare),
     Blame(blame::Blame),
     Check(preflight::Preflight),
@@ -10,6 +12,8 @@ impl Tool {
     pub(super) fn poll(&mut self) -> bool {
         match self {
             Self::Compare(v) => v.poll(),
+            Self::Log(v, _) => v.poll(),
+            Self::Commit(v) => v.poll(),
             Self::Blame(v) => v.poll(),
             Self::Check(v) => v.poll(),
         }
@@ -17,6 +21,8 @@ impl Tool {
     pub(super) fn busy(&self) -> bool {
         match self {
             Self::Compare(v) => v.busy(),
+            Self::Log(v, _) => v.busy(),
+            Self::Commit(v) => v.busy(),
             Self::Blame(v) => v.busy(),
             Self::Check(v) => v.busy(),
         }
@@ -25,6 +31,8 @@ impl Tool {
         let area = f.area();
         match self {
             Self::Compare(v) => v.render(f, area, theme),
+            Self::Log(v, _) => v.render(f, area, theme),
+            Self::Commit(v) => v.render(f, area, theme),
             Self::Blame(v) => v.render(f, area, theme),
             Self::Check(v) => v.render(f, area, theme),
         }
@@ -34,6 +42,37 @@ impl Tool {
 impl Desk {
     pub(super) fn open_tool(&mut self, code: KeyCode) {
         self.tool = match code {
+            KeyCode::Char('M') => {
+                let Some(panel) = self
+                    .readers
+                    .first()
+                    .filter(|t| self.reading && t.pane == Pane::Changes)
+                    .and_then(|t| t.panel.as_ref())
+                else {
+                    self.notify("请先按 G 打开单仓 Git 面板".into());
+                    return;
+                };
+                let (Some(root), Some(branch)) = (panel.root(), panel.branch()) else {
+                    self.notify("请等待 Git 状态就绪或按 r 刷新".into());
+                    return;
+                };
+                Some(Tool::Commit(Box::new(commit::Editor::new(
+                    root.to_owned(),
+                    branch.to_owned(),
+                ))))
+            }
+            KeyCode::Char('I') => {
+                let Some((file, _)) = self
+                    .readers
+                    .first()
+                    .filter(|t| self.reading && t.pane == Pane::Files)
+                    .and_then(|t| t.browser.source_position())
+                else {
+                    self.notify("请先打开文本源码".into());
+                    return;
+                };
+                Some(Tool::Log(Box::new(history::History::for_file(file)), None))
+            }
             KeyCode::Char('B') => {
                 let dir = if self.reading {
                     Some(self.readers[0].dir())
@@ -86,16 +125,42 @@ impl Desk {
         };
     }
     pub(super) fn tool_key(&mut self, mut tool: Tool, key: KeyEvent) -> bool {
-        if key.code == KeyCode::Char('q') {
+        if key.code == KeyCode::Char('q') && !matches!(tool, Tool::Commit(_)) {
             return true;
         }
         match &mut tool {
+            Tool::Commit(v) => {
+                if v.key(key) {
+                    return false;
+                }
+            }
+            Tool::Log(v, back) => {
+                if key.code == KeyCode::Char('H')
+                    || (back.is_none() && key.code == KeyCode::Char('I'))
+                    || v.key(key)
+                {
+                    self.tool = back.take().map(Tool::Blame);
+                    return false;
+                }
+            }
             Tool::Compare(v) => {
                 if v.key(key) {
                     return false;
                 }
             }
             Tool::Blame(v) => {
+                if key.code == KeyCode::Char('H')
+                    && let Some((dir, oid)) = v.commit()
+                {
+                    let Tool::Blame(previous) = tool else {
+                        unreachable!()
+                    };
+                    self.tool = Some(Tool::Log(
+                        Box::new(history::History::for_commit(dir, oid)),
+                        Some(previous),
+                    ));
+                    return false;
+                }
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('L')) {
                     return false;
                 }

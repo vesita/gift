@@ -9,6 +9,7 @@ const LIMIT: usize = 128 * 1024;
 pub struct Commit {
     oid: String,
     parents: String,
+    followed: Option<File>,
     pub date: String,
     pub author: String,
     pub subject: String,
@@ -25,51 +26,142 @@ fn invalid() -> GiftError {
     GiftError::Other("历史记录格式异常，请刷新".into())
 }
 
+#[derive(Clone, Debug)]
+pub enum Scope {
+    Recent(PathBuf),
+    File(PathBuf),
+    Commit(PathBuf, String),
+}
+
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn recent(dir: &Path) -> GiftResult<(PathBuf, Vec<Commit>)> {
-    let raw = git::raw_text(dir, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(raw.strip_suffix('\n').ok_or_else(invalid)?);
-    let head = git::run_readonly(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if head.status.code() == Some(1)
-        && git::run_readonly(&root, &["symbolic-ref", "-q", "HEAD"])?
-            .status
-            .success()
-    {
-        return Ok((root, Vec::new()));
-    }
-    let text = git::raw_text(
-        &root,
-        &[
+    Scope::Recent(dir.into()).load()
+}
+
+impl Scope {
+    pub fn load(&self) -> GiftResult<(PathBuf, Vec<Commit>)> {
+        let dir = match self {
+            Self::Recent(dir) | Self::Commit(dir, _) => dir,
+            Self::File(file) => {
+                if !file.is_absolute()
+                    || !file.is_file()
+                    || file.canonicalize().as_ref().ok() != Some(file)
+                {
+                    return Err(GiftError::Other(
+                        "文件已移动或路径包含符号链接，请重新选择".into(),
+                    ));
+                }
+                file.parent().ok_or_else(invalid)?
+            }
+        };
+        let raw = git::raw_text(dir, &["rev-parse", "--show-toplevel"])?;
+        let root = PathBuf::from(raw.strip_suffix('\n').ok_or_else(invalid)?);
+        let (rev, count) = if let Self::Commit(_, oid) = self {
+            if !valid_oid(oid) {
+                return Err(GiftError::Other("需要完整提交 ID".into()));
+            }
+            (oid.as_str(), 1)
+        } else {
+            let head = git::run_readonly(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+            if head.status.code() == Some(1)
+                && git::run_readonly(&root, &["symbolic-ref", "-q", "HEAD"])?
+                    .status
+                    .success()
+            {
+                return Ok((root, Vec::new()));
+            }
+            ("HEAD", RECENT)
+        };
+        let limit = format!("--max-count={count}");
+        let mut args = vec![
+            "--literal-pathspecs",
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-show-signature",
             "--no-decorate",
             "--no-color",
             "--no-notes",
             "--format=%H%x00%P%x00%as%x00%an%x00%s",
             "-z",
-            &format!("--max-count={RECENT}"),
-            "HEAD",
-            "--",
-        ],
-    )?;
-    let mut fields = text.split_terminator('\0');
-    let mut commits = Vec::new();
-    while let Some(oid) = fields.next() {
-        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid());
+            &limit,
+        ];
+        if let Self::File(file) = self {
+            let path = file
+                .strip_prefix(&root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(invalid)?;
+            args.extend([
+                "--follow",
+                "--find-renames",
+                "--name-status",
+                "--no-relative",
+                rev,
+                "--",
+                path,
+            ]);
+        } else {
+            args.extend([rev, "--"]);
         }
-        let mut next = || fields.next().map(str::to_owned).ok_or_else(invalid);
-        commits.push(Commit {
-            oid: oid.to_owned(),
-            parents: next()?,
-            date: next()?,
-            author: next()?,
-            subject: next()?,
-        });
+        let text = git::raw_text(&root, &args)?;
+        let mut fields = text.split_terminator('\0');
+        let mut commits = Vec::new();
+        while let Some(oid) = fields.next() {
+            if !valid_oid(oid) {
+                return Err(invalid());
+            }
+            let mut next = || fields.next().map(str::to_owned).ok_or_else(invalid);
+            let mut commit = Commit {
+                oid: oid.to_owned(),
+                followed: None,
+                parents: next()?,
+                date: next()?,
+                author: next()?,
+                subject: next()?,
+            };
+            if matches!(self, Self::File(_)) {
+                let status = fields.next().ok_or_else(invalid)?.trim_start_matches('\n');
+                commit.followed = Some(File::read(status, &mut fields)?);
+            }
+            commits.push(commit);
+        }
+        if matches!(self, Self::Commit(..))
+            && !commits
+                .first()
+                .is_some_and(|c| c.oid.eq_ignore_ascii_case(rev))
+        {
+            return Err(GiftError::Other("无法读取指定提交".into()));
+        }
+        Ok((root, commits))
     }
-    Ok((root, commits))
+}
+
+impl File {
+    fn read<'a>(status: &str, fields: &mut impl Iterator<Item = &'a str>) -> GiftResult<Self> {
+        let mut path = fields.next().ok_or_else(invalid)?;
+        let old_path = if status.starts_with(['R', 'C']) {
+            let old = path.to_owned();
+            path = fields.next().ok_or_else(invalid)?;
+            Some(old)
+        } else {
+            None
+        };
+        Ok(Self {
+            status: status.into(),
+            path: path.into(),
+            old_path,
+        })
+    }
 }
 
 impl Commit {
+    pub fn followed_file(&self) -> Option<&File> {
+        self.followed.as_ref()
+    }
     pub fn short(&self) -> &str {
         &self.oid[..10]
     }
@@ -83,6 +175,9 @@ impl Commit {
         }
     }
     pub fn files(&self, root: &Path) -> GiftResult<Vec<File>> {
+        if let Some(file) = &self.followed {
+            return Ok(vec![file.clone()]);
+        }
         self.diff().files(root)
     }
     pub fn patch(&self, root: &Path, file: &File) -> GiftResult<String> {
@@ -123,19 +218,7 @@ impl TreeDiff<'_> {
         let mut fields = data.split_terminator('\0');
         let mut files = Vec::new();
         while let Some(status) = fields.next() {
-            let mut path = fields.next().ok_or_else(invalid)?;
-            let old_path = if status.starts_with(['R', 'C']) {
-                let old = path.to_owned();
-                path = fields.next().ok_or_else(invalid)?;
-                Some(old)
-            } else {
-                None
-            };
-            files.push(File {
-                status: status.to_owned(),
-                path: path.to_owned(),
-                old_path,
-            });
+            files.push(File::read(status, &mut fields)?);
         }
         Ok(files)
     }
@@ -221,6 +304,60 @@ mod tests {
             .unwrap();
         assert!(diff.contains("+root content"));
         assert!(!diff.contains("other content"));
+        let (_, followed) = Scope::File(root.join("new name")).load().unwrap();
+        assert_eq!(followed.len(), 2);
+        let renamed = &followed[0];
+        let file = &renamed.files(&root).unwrap()[0];
+        assert_eq!(file.old_path.as_deref(), Some(name));
+        assert!(
+            renamed
+                .patch(&root, file)
+                .unwrap()
+                .contains("rename to new name")
+        );
+        let files = followed[1].files(&root).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, name);
+        assert_eq!(followed[1].patch(&root, &files[0]).unwrap(), diff);
+        let (_, detail) = Scope::Commit(root.clone(), initial.oid.clone())
+            .load()
+            .unwrap();
+        assert_eq!(detail.len(), 1);
+        assert_eq!(detail[0].files(&root).unwrap().len(), 2);
+        for bad in ["HEAD", "--all", initial.short(), &"f".repeat(40)] {
+            assert!(Scope::Commit(root.clone(), bad.into()).load().is_err());
+        }
+    }
+    #[test]
+    fn old_commit_outside_recent_and_literal_file_filter() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let run = |a: &[&str]| git(&root, a);
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "test@example.org"]);
+        let path = root.join(":(glob)*.rs");
+        fs::write(&path, "original\n").unwrap();
+        fs::write(root.join("second.rs"), "other\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+        let old = recent(&root).unwrap().1.remove(0);
+        for _ in 0..RECENT {
+            run(&["commit", "--allow-empty", "-m", "later"]);
+        }
+        let before = fs::read(root.join(".git/index")).unwrap();
+        let recent = recent(&root).unwrap().1;
+        assert_eq!(recent.len(), RECENT);
+        assert!(recent.iter().all(|c| c.oid != old.oid));
+        let (_, detail) = Scope::Commit(root.clone(), old.oid.clone()).load().unwrap();
+        assert_eq!(detail[0].oid, old.oid);
+        assert_eq!(detail[0].files(&root).unwrap().len(), 2);
+        let (_, files) = Scope::File(path).load().unwrap();
+        assert_eq!(files.len(), 1);
+        let only = files[0].files(&root).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].path, ":(glob)*.rs");
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
     }
     #[test]
     fn historical_patch_does_not_read_working_copy_and_is_bounded() {

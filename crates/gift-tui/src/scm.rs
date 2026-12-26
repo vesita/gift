@@ -50,6 +50,9 @@ struct Diff {
 
 // 普通补丁的行前缀占一列，合并差异则每个父提交各占一列。
 fn header(text: &str) -> Option<(usize, usize)> {
+    if !text.starts_with("@@") {
+        return None;
+    }
     let mut parts = text.split_ascii_whitespace();
     let marker = parts.next()?;
     if !matches!(marker, "@@" | "@@@") {
@@ -116,7 +119,7 @@ impl Diff {
 enum Request {
     Scan(PathBuf),
     Patch(PathBuf, String, Change),
-    Apply(Box<Selection>),
+    Apply(Box<Selection>, Option<usize>),
 }
 type Badges = HashMap<PathBuf, [char; 2]>;
 
@@ -142,7 +145,7 @@ enum Reply {
 
 enum Action {
     Idle,
-    Confirm(Box<Selection>),
+    Confirm(Box<Selection>, Option<usize>),
     Writing,
 }
 
@@ -186,11 +189,19 @@ impl Panel {
                         let selection = Selection::capture(&root, &branch, &change)
                             .map(Box::new)
                             .map_err(|e| safe(&e.to_string()));
-                        patch(&root, &change)
-                            .map(|text| Reply::Patched(Diff::parse(&text), selection))
+                        patch(&root, &change).map(|text| {
+                            Reply::Patched(
+                                Diff::parse(&text),
+                                selection.map(|s| Box::new(s.with_preview(text))),
+                            )
+                        })
                     }
-                    Request::Apply(selection) => Ok(Reply::Applied(
-                        selection.apply().map_err(|e| safe(&e.to_string())),
+                    Request::Apply(selection, hunk) => Ok(Reply::Applied(
+                        match hunk {
+                            Some(i) => selection.apply_hunk(i),
+                            None => selection.apply(),
+                        }
+                        .map_err(|e| safe(&e.to_string())),
                     )),
                 };
                 if results
@@ -358,21 +369,21 @@ impl Panel {
         if self.modal() {
             if key.kind == KeyEventKind::Press
                 && key.modifiers.is_empty()
-                && matches!(self.action, Action::Confirm(_))
+                && matches!(self.action, Action::Confirm(..))
             {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('n') => {
-                        if let Action::Confirm(s) =
+                        if let Action::Confirm(s, _) =
                             std::mem::replace(&mut self.action, Action::Idle)
                         {
                             self.selection = Some(Ok(s));
                         }
                     }
                     KeyCode::Char('y') if self.target_visible => {
-                        if let Action::Confirm(s) =
+                        if let Action::Confirm(s, hunk) =
                             std::mem::replace(&mut self.action, Action::Writing)
                         {
-                            self.request(Request::Apply(s));
+                            self.request(Request::Apply(s, hunk));
                         }
                     }
                     _ => {}
@@ -384,18 +395,44 @@ impl Panel {
         match key.code {
             KeyCode::Char('r') => self.reload(),
             _ if self.scanning || self.current().is_none() => {}
-            KeyCode::Char(c @ ('s' | 'u'))
+            KeyCode::Char(c @ ('s' | 'u' | 'a' | 'z'))
                 if key.modifiers.is_empty() && key.kind == KeyEventKind::Press =>
             {
                 let change = self.current()?;
+                let hunk = if matches!(c, 'a' | 'z') {
+                    if change.status != 'M'
+                        || !matches!(
+                            (c, change.layer),
+                            ('a', Layer::Unstaged) | ('z', Layer::Staged)
+                        )
+                    {
+                        self.notice = Some("a 暂存未暂存修改块，z 取消已暂存修改块".into());
+                        return None;
+                    }
+                    let idx = self
+                        .view
+                        .diff
+                        .hunks
+                        .partition_point(|&p| p <= self.view.cursor);
+                    if !self.focused || idx == 0 {
+                        self.notice = Some("先按 [ 或 ] 选择文本变更块".into());
+                        return None;
+                    }
+                    Some(idx - 1)
+                } else {
+                    None
+                };
                 if !matches!(
                     (c, change.layer),
-                    ('s', Layer::Unstaged | Layer::Untracked) | ('u', Layer::Staged)
+                    ('s', Layer::Unstaged | Layer::Untracked)
+                        | ('u' | 'z', Layer::Staged)
+                        | ('a', Layer::Unstaged)
                 ) {
                     self.notice = Some("s 适用于未暂存或未跟踪，u 适用于已暂存".into());
                 } else if self.snapshot.as_ref()?.changes.iter().any(|other| {
                     other.layer == Layer::Conflict
                         || other != change
+                            && !(hunk.is_some() && other.status == 'M' && other.old_path.is_none())
                             && (other.path == change.path
                                 || other.old_path.as_ref() == Some(&change.path))
                 }) {
@@ -403,8 +440,15 @@ impl Panel {
                 } else {
                     match self.selection.take() {
                         Some(Ok(s)) => {
+                            if let Some(i) = hunk
+                                && let Err(e) = s.hunk_patch(i)
+                            {
+                                self.notice = Some(safe(&e.to_string()));
+                                self.selection = Some(Ok(s));
+                                return None;
+                            }
                             self.target_visible = false;
-                            self.action = Action::Confirm(s);
+                            self.action = Action::Confirm(s, hunk);
                         }
                         Some(Err(e)) => {
                             self.notice = Some(e.clone());
@@ -462,7 +506,7 @@ impl Panel {
         }
         let hint = if matches!(self.action, Action::Writing) {
             Line::styled("正在核验并更新索引…", theme.warning_style())
-        } else if matches!(self.action, Action::Confirm(_))
+        } else if let Action::Confirm(_, hunk) = self.action
             && let Some(c) = self.current()
         {
             let action = if c.layer == Layer::Staged {
@@ -479,16 +523,30 @@ impl Panel {
                 height,
             );
             frame.render_widget(Clear, popup);
-            let block = panel_block(format!(" {action}整文件 · {} ", c.status), theme)
+            let scope = if hunk.is_some() {
+                "变更块"
+            } else {
+                "整文件"
+            };
+            let block = panel_block(format!(" {action}{scope} · {} ", c.status), theme)
                 .border_style(theme.warning_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let mut rows = Vec::new();
+            let block_info = hunk.map(|i| {
+                let diff = &self.view.diff;
+                let header = &diff.rows[diff.hunks[i]].text;
+                let ranges = header.split(" @@").next().unwrap_or(header);
+                format!("{}/{} {ranges} @@", i + 1, diff.hunks.len())
+            });
             for (label, value) in [
                 ("分支", self.branch().unwrap_or_default()),
                 ("工作树", self.dir.to_str().unwrap_or_default()),
                 ("文件", c.path.to_str().unwrap_or_default()),
-            ] {
+            ]
+            .into_iter()
+            .chain(block_info.as_deref().map(|s| ("块", s)))
+            {
                 let mut row = format!("{label} ");
                 let mut used = Line::from(row.as_str()).width();
                 for ch in safe(&value.replace('\\', "\\\\")).chars() {
@@ -519,10 +577,10 @@ impl Panel {
         } else if self.scanning {
             Line::styled("正在读取 Git 变更…", theme.muted_style())
         } else if narrow {
-            Line::from("s 暂存  u 取消暂存  Tab 切换  r 刷新")
+            Line::from("s/u 整文件  [ ] 选块  a/z 块暂存/取消")
         } else {
             Line::from(
-                " s 暂存  u 取消暂存  Tab 切换  ↑↓ 选择  ←→ 横移  [ ] 变更块  Enter 源码  r 刷新",
+                " s/u 暂存/取消整文件  [ ] 选块  a/z 暂存/取消块  Tab 切换  Enter 源码  r 刷新",
             )
         };
         frame.render_widget(Paragraph::new(hint), hints);
@@ -808,6 +866,55 @@ mod tests {
             .replace(' ', "")
     }
     #[test]
+    fn selecting_a_hunk_cancel_confirm_and_reverse_keeps_other_changes() {
+        let repo = setup();
+        let root = repo.path().canonicalize().unwrap();
+        let path = root.join("src/main.rs");
+        let base = fs::read_to_string(&path).unwrap();
+        let second = base.replace("base 35\n", "second\n");
+        let all = second.replace("base 4\n", "first\n");
+        fs::write(&path, &all).unwrap();
+        let mut p = Panel::new(root.clone());
+        settle(&mut p);
+        let index = || gift_core::git::raw_text(&root, &["show", ":src/main.rs"]).unwrap();
+        key(&mut p, KeyCode::Char('a'));
+        assert!(!p.modal());
+        for c in [']', ']', 'a'] {
+            key(&mut p, KeyCode::Char(c));
+        }
+        assert!(p.modal());
+        let prompt = screen(&mut p, 40);
+        assert!(
+            prompt.contains("暂存变更块") && prompt.contains("2/2@@"),
+            "{prompt}"
+        );
+        key(&mut p, KeyCode::Esc);
+        assert_eq!(index(), base);
+        key(&mut p, KeyCode::Char('a'));
+        screen(&mut p, 110);
+        key(&mut p, KeyCode::Char('y'));
+        settle(&mut p);
+        assert!(p.take_changed(), "{:?}", p.notice);
+        assert_eq!(index(), second);
+        assert_eq!(p.badge(&path), Some(['M', 'M']));
+        if p.focused {
+            key(&mut p, KeyCode::Tab);
+        }
+        key(&mut p, KeyCode::Home);
+        settle(&mut p);
+        key(&mut p, KeyCode::Char('u'));
+        assert!(!p.modal());
+        for c in [']', 'z'] {
+            key(&mut p, KeyCode::Char(c));
+        }
+        assert!(screen(&mut p, 110).contains("取消暂存变更块"));
+        key(&mut p, KeyCode::Char('y'));
+        settle(&mut p);
+        assert!(p.take_changed());
+        assert_eq!(index(), base);
+        assert_eq!(fs::read_to_string(path).unwrap(), all);
+    }
+    #[test]
     fn staging_requires_confirmation_and_emits_one_refresh() {
         let repo = setup();
         let file = repo.path().join("src/main.rs");
@@ -831,7 +938,7 @@ mod tests {
             key(&mut p, KeyCode::Char(action));
             screen(&mut p, 20);
             key(&mut p, KeyCode::Char('y'));
-            assert!(matches!(p.action, Action::Confirm(_)));
+            assert!(matches!(p.action, Action::Confirm(..)));
             screen(&mut p, 40);
             key(&mut p, KeyCode::Char('y'));
             assert!(p.modal());
@@ -920,6 +1027,8 @@ mod tests {
     }
     #[test]
     fn combined_patch_counts_only_result_lines() {
+        let nested = Diff::parse("@@ -1,2 +1,2 @@\n @@ -9,1 +9,1 @@\n-old\n+new\n");
+        assert_eq!(nested.hunks, vec![0]);
         let d =
             Diff::parse("@@@ -9,3 -8,3 +6,5 @@@\n  neutral\n- removed\n +added\n++more\n  end\n");
         assert_eq!(d.source(0), 7);

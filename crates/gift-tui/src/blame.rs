@@ -49,6 +49,16 @@ impl Blame {
         };
         true
     }
+    pub(super) fn commit(&self) -> Option<(PathBuf, String)> {
+        let State::Ready(source) = &self.state else {
+            return None;
+        };
+        let row = source.rows.get(self.selected)?;
+        Some((
+            self.file.parent()?.to_owned(),
+            row.revision.as_ref()?.oid.clone(),
+        ))
+    }
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<usize> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -94,10 +104,12 @@ impl Blame {
             Paragraph::new(format!(" Git Blame · {status}{name}")).style(theme.title_style()),
             title,
         );
-        let hint = if area.width < 68 {
+        let hint = if self.commit().is_none() {
             "↑↓ 选择  Enter 源码  r 刷新  Esc 返回"
+        } else if area.width < 68 {
+            "H 提交详情  Enter 源码  Esc 返回"
         } else {
-            "↑↓ 选择  PgUp/PgDn 翻页  Home/End 首尾  Enter 源码  r 刷新  L/Esc 返回"
+            "H 提交详情  ↑↓ 选择  PgUp/PgDn 翻页  Home/End 首尾  Enter 源码  r 刷新  L/Esc 返回"
         };
         frame.render_widget(Paragraph::new(hint).style(theme.muted_style()), keys);
         let source = match &self.state {

@@ -365,7 +365,29 @@ impl Desk {
 
     pub(super) fn poll(&mut self) -> bool {
         if let Some(tool) = &mut self.tool {
-            return tool.poll();
+            let redraw = tool.poll();
+            if let tools::Tool::Commit(v) = tool
+                && v.take_changed()
+            {
+                let root = self.readers[0]
+                    .panel
+                    .as_ref()
+                    .and_then(scm::Panel::root)
+                    .map(Path::to_owned);
+                for tab in &mut self.readers {
+                    let same_tree = workspace::tree_root(tab.dir()) == root.as_deref();
+                    if let Some(h) = &mut tab.history
+                        && (h.root() == root.as_deref() || h.root().is_none() && same_tree)
+                    {
+                        h.reload();
+                    }
+                }
+                if let Some(panel) = &mut self.readers[0].panel {
+                    panel.reload();
+                }
+                self.index_changed();
+            }
+            return redraw;
         }
         if let Some(finder) = &mut self.finder {
             return finder.poll();
@@ -642,7 +664,10 @@ impl Desk {
             return false;
         }
         let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
+        if ctrl
+            && key.code == KeyCode::Char('c')
+            && !matches!(self.tool, Some(tools::Tool::Commit(_)))
+        {
             return true;
         }
         if self.pending_session.is_some() {
@@ -722,7 +747,7 @@ impl Desk {
             || !self.readers[0].browser.editing_input()
         {
             match key.code {
-                KeyCode::Char('B' | 'K' | 'L') if !ctrl => {
+                KeyCode::Char('B' | 'K' | 'L' | 'I' | 'M') if !ctrl => {
                     self.open_tool(key.code);
                     return false;
                 }
@@ -1038,9 +1063,9 @@ impl Desk {
                     Span::styled(" gift ", theme.brand_style()),
                     Span::styled(
                         match self.readers[0].pane {
-                            Pane::Changes => " G 源码  s 暂存  u 取消暂存  B 比较  H 历史  Ctrl+P 切换  w 工作台  ",
+                            Pane::Changes => " M 本地提交  a/z 暂存块/取消  s/u 整文件  G 源码  B 比较  H 历史  w 工作台  ",
                             Pane::History { .. } => " H 返回  G 变更  Ctrl+P 切换  w 工作台  ",
-                            Pane::Files => " Ctrl+O 文件  F 全文  Ctrl+G 行  L 追溯  B 比较  G 变更  H 历史  Ctrl+P 切换  w 工作台  S 保存  R 恢复  ",
+                            Pane::Files => " Ctrl+O 文件  F 全文  I 文件历史  L 追溯  Ctrl+G 行  B 比较  G 变更  H 历史  Ctrl+P 切换  w 工作台  S 保存  R 恢复  ",
                         },
                         theme.accent_style(),
                     ),
@@ -1252,6 +1277,96 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 25)).unwrap();
         let frame = term.draw(|f| d.draw(f)).unwrap();
         frame.buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn commit_one_hunk_then_follow_its_line_back_to_the_commit() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| gift_core::git::run_ok(&root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        for (name, value) in [
+            ("user.name", "Demo"),
+            ("user.email", "demo@example.test"),
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", ".git/hooks-disabled"),
+        ] {
+            git(&["config", name, value]);
+        }
+        let file = root.join("sample.rs");
+        let base = (1..=50).map(|i| format!("line {i}\n")).collect::<String>();
+        fs::write(&file, &base).unwrap();
+        git(&["add", "sample.rs"]);
+        git(&["commit", "-m", "BASE_CHANGE"]);
+        let first = base.replace("line 5\n", "FIRST_CHANGE\n");
+        let both = first.replace("line 42\n", "LAST_CHANGE\n");
+        fs::write(&file, &both).unwrap();
+        let mut d = start(&root);
+        wait(&mut d);
+        press(&mut d, 'G');
+        wait(&mut d);
+        press(&mut d, ']');
+        press(&mut d, 'a');
+        screen(&mut d, 120);
+        press(&mut d, 'y');
+        wait(&mut d);
+        assert_eq!(
+            git(&["show", ":sample.rs"]).stdout,
+            first.as_bytes(),
+            "{}",
+            screen(&mut d, 120)
+        );
+        press(&mut d, 'M');
+        wait(&mut d);
+        for c in "fix: qG selected".chars() {
+            assert!(!press(&mut d, c));
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE);
+        d.key(enter);
+        for c in "body text".chars() {
+            assert!(!press(&mut d, c));
+        }
+        screen(&mut d, 120);
+        d.key(KeyEvent::new(KeyCode::F(2), event::KeyModifiers::NONE));
+        wait(&mut d);
+        screen(&mut d, 120);
+        press(&mut d, 'y');
+        wait(&mut d);
+        assert_eq!(
+            git(&["show", "HEAD:sample.rs"]).stdout,
+            first.as_bytes(),
+            "{}",
+            screen(&mut d, 120)
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), both);
+        let message = String::from_utf8(git(&["log", "-1", "--format=%B"]).stdout).unwrap();
+        assert_eq!(message.trim(), "fix: qG selected\n\nbody text");
+        if d.tool.is_some() {
+            d.key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        }
+        wait(&mut d);
+        press(&mut d, 'G');
+        d.readers[0].browser.jump(file.clone(), 5);
+        wait(&mut d);
+        press(&mut d, 'I');
+        wait(&mut d);
+        let view = screen(&mut d, 120);
+        assert!(
+            view.contains("BASE_CHANGE") && view.contains("selected"),
+            "{view}"
+        );
+        press(&mut d, 'I');
+        press(&mut d, 'L');
+        wait(&mut d);
+        press(&mut d, 'H');
+        wait(&mut d);
+        assert!(matches!(d.tool, Some(tools::Tool::Log(_, Some(_)))));
+        assert!(screen(&mut d, 120).contains("FIRST_CHANGE"));
+        press(&mut d, 'H');
+        assert!(matches!(d.tool, Some(tools::Tool::Blame(_))));
+        d.key(enter);
+        wait(&mut d);
+        assert_eq!(d.readers[0].browser.source_position(), Some((file, 5)));
     }
 
     #[test]

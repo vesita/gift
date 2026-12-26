@@ -3,6 +3,7 @@
 //! 首版只做项目登记与工作树生命周期；合并、清理、远端操作都不在核心自动执行。
 
 pub mod blame;
+pub mod commit;
 pub mod compare;
 pub mod controller;
 pub mod error;

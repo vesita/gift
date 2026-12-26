@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
+mod hunk;
 
 fn reject(message: &str) -> GiftError {
     GiftError::Other(message.into())
@@ -99,6 +100,7 @@ pub struct Selection {
     branch: String,
     change: Change,
     state: State,
+    preview: Option<String>,
 }
 impl Selection {
     pub fn capture(root: &Path, branch: &str, change: &Change) -> GiftResult<Self> {
@@ -117,9 +119,10 @@ impl Selection {
             branch: branch.to_owned(),
             change: change.clone(),
             state,
+            preview: None,
         })
     }
-    fn check(&self, after: bool) -> GiftResult<()> {
+    fn check(&self, after: bool, hunk: bool) -> GiftResult<()> {
         if crate::controller::operation_state(&self.root).is_some() {
             return Err(reject("Git 操作进行中，请先完成或中止该操作"));
         }
@@ -141,22 +144,39 @@ impl Selection {
                     .as_ref()
                     .is_some_and(|old| old.starts_with(p) || p.starts_with(old))
         });
-        let one = related.next().ok_or_else(stale)?;
-        if related.next().is_some() || one.old_path.is_some() {
-            return Err(reject("部分暂存、重命名或路径重叠，请用 Git 处理"));
-        }
-        if after {
-            let expected = match (self.change.layer, self.change.status) {
-                (Layer::Staged, 'A') => (Layer::Untracked, '?'),
-                (Layer::Staged, s) => (Layer::Unstaged, s),
-                (Layer::Untracked, _) => (Layer::Staged, 'A'),
-                (_, s) => (Layer::Staged, s),
-            };
-            if one.path != *p || (one.layer, one.status) != expected {
+        if hunk {
+            let mut found = false;
+            for c in related {
+                if c.path != *p
+                    || c.old_path.is_some()
+                    || c.status != 'M'
+                    || !matches!(c.layer, Layer::Staged | Layer::Unstaged)
+                {
+                    return Err(reject("变更块仅支持普通文本文件的修改"));
+                }
+                found |= c == &self.change;
+            }
+            if !after && !found {
                 return Err(stale());
             }
-        } else if one != &self.change {
-            return Err(stale());
+        } else {
+            let one = related.next().ok_or_else(stale)?;
+            if related.next().is_some() || one.old_path.is_some() {
+                return Err(reject("部分暂存、重命名或路径重叠，请用 Git 处理"));
+            }
+            if after {
+                let expected = match (self.change.layer, self.change.status) {
+                    (Layer::Staged, 'A') => (Layer::Untracked, '?'),
+                    (Layer::Staged, s) => (Layer::Unstaged, s),
+                    (Layer::Untracked, _) => (Layer::Staged, 'A'),
+                    (_, s) => (Layer::Staged, s),
+                };
+                if one.path != *p || (one.layer, one.status) != expected {
+                    return Err(stale());
+                }
+            } else if one != &self.change {
+                return Err(stale());
+            }
         }
         let mut state = State::read(&self.root, &self.change)?;
         if after {
@@ -164,6 +184,18 @@ impl Selection {
         }
         if self.state != state {
             return Err(stale());
+        }
+        Ok(())
+    }
+    fn check_filter(&self, path: &str) -> GiftResult<()> {
+        let attrs = git::raw_text(&self.root, &["check-attr", "-z", "filter", "--", path])?;
+        let mut fields = attrs.split_terminator('\0');
+        if fields.next() != Some(path)
+            || fields.next() != Some("filter")
+            || !matches!(fields.next(), Some("unset" | "unspecified"))
+            || fields.next().is_some()
+        {
+            return Err(reject("文件配置了 Git 过滤器，请用 Git 处理"));
         }
         Ok(())
     }
@@ -188,15 +220,7 @@ impl Selection {
                 return Err(reject("仅支持删除普通文件"));
             }
         }
-        let attrs = git::raw_text(&self.root, &["check-attr", "-z", "filter", "--", path])?;
-        let mut fields = attrs.split_terminator('\0');
-        if fields.next() != Some(path)
-            || fields.next() != Some("filter")
-            || !matches!(fields.next(), Some("unset" | "unspecified"))
-            || fields.next().is_some()
-        {
-            return Err(reject("文件配置了 Git 过滤器，请用 Git 处理"));
-        }
+        self.check_filter(path)?;
         let mut args = vec![
             "--literal-pathspecs",
             "-c",
@@ -217,9 +241,9 @@ impl Selection {
             (_, 'D') => args.extend(["update-index", "--remove", "--", path]),
             _ => args.extend(["update-index", "--add", "--", path]),
         }
-        self.check(false)?;
+        self.check(false, false)?;
         git::run_ok_local(&self.root, &args)?;
-        self.check(true)
+        self.check(true, false)
             .map_err(|e| reject(&format!("索引命令已执行，请核对结果 · {e}")))
     }
 }
