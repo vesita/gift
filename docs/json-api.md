@@ -38,6 +38,8 @@
 | `gift overview [--group <id>] --json` | `Overview` |
 | `gift context --task <id> --json` | `TaskContext` |
 | `gift task check <id> --full --json` | `TaskReview` |
+| `gift task diff <id> [--base project=branch]... --json` | `TaskDiff` |
+| `gift task handoff <id> [--base project=branch]... --json` | `TaskHandoff` |
 | `gift task create/adopt/attach/archive ... --json` | `TaskSummary` |
 | `gift task list --json` | `TaskSummary[]` |
 | `gift task show/status ... --json` | `TaskStatus` / `TaskStatus[]` |
@@ -310,6 +312,16 @@
   - `sync` 取 `in_sync`、`ahead`、`behind`、`diverged`、`no_upstream` 或 `unknown`，非零差距附 `ahead` 或 `behind`。只读取本地引用。
   - `integration[]` 按 `target` 给出 `status`。`contained` 表示目标包含分支提交，`unconfirmed` 表示祖先关系未能证明集成（例如压缩合并），`unknown` 表示无法查询。空数组表示无法确定目标。
   - `removal_blockers[]` 可含 `missing`、`unmanaged`、`dirty`、`conflict`、`operation`、`locked`、`prunable`、`current_directory`、`unknown`。空数组仅表示未发现这些阻碍，删除时仍需重新校验。
+
+### 任务变更与交接
+
+`TaskDiff` 含 `root`、`task`、`complete`、`warnings[]`、`totals` 和 `worktrees[]`。每项沿用 `TaskContext` 的工作树字段，`base` 是本次比较使用的本地分支。工作树缺失、非托管、索引冲突、基点不可用或查询失败时，相关项的 `changes` 为 null，`error` 说明原因。此时 `complete=false`，退出码 1，汇总只计成功项。
+
+- `changes.head` 和 `merge_base` 是完整提交 ID。`commit_count` 为共同基点到 HEAD 的提交数，`commits[]` 返回至多 10 条最近提交的 `oid` 和 `subject`。
+- `committed`、`staged`、`unstaged` 依次比较共同基点与 HEAD、HEAD 与索引、索引与工作目录。每层含 `additions`、`deletions` 和完整 `files[]`，文件项含 `path`、可空的 `old_path` 及增删行数。二进制文件的两个行数为 null，不计入行数总和。`untracked[]` 是未忽略的未跟踪路径列表。
+- `totals.compared` 是成功统计的工作树数，`commits` 和 `untracked` 分别是提交数和未跟踪文件数。三个变更层分别汇总 `files`、`additions`、`deletions`、`binary`，跨层不去重。
+
+`TaskHandoff` 在 `TaskDiff` 上增加 `worktrees_ok`（基础工作树检查）和 `reviews[]`（与 `TaskReview` 相同）。`complete` 仅表示统计完整性。工作树有改动或分支领先上游时仍可完整交接。
 
 ### 工作树清理建议
 

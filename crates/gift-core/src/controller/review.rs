@@ -196,6 +196,21 @@ pub(super) fn summary(
 impl Controller {
     pub fn review_task(&self, id: &str) -> GiftResult<TaskReview> {
         let mut check = self.task_check(id)?;
+        let reviews = self.review_rows(&check);
+        for review in &reviews {
+            if review.needs_attention() {
+                check.warnings.push(format!(
+                    "{} / {} {}",
+                    review.project,
+                    review.branch,
+                    review.summary()
+                ));
+            }
+        }
+        Ok(TaskReview { check, reviews })
+    }
+
+    pub(super) fn review_rows(&self, check: &TaskCheck) -> Vec<WorktreeReview> {
         let mut reviews = Vec::new();
         for row in &check.worktrees {
             let project = self.project(&row.project).ok();
@@ -209,17 +224,9 @@ impl Controller {
                     .unwrap_or_default(),
                 removal_blockers: self.removal_blockers(row, project.as_ref()),
             };
-            if review.needs_attention() {
-                check.warnings.push(format!(
-                    "{} / {} {}",
-                    row.project,
-                    row.branch,
-                    review.summary()
-                ));
-            }
             reviews.push(review);
         }
-        Ok(TaskReview { check, reviews })
+        reviews
     }
 
     fn removal_blockers(

@@ -33,6 +33,7 @@ fn command(repo: &Path, args: &[&str], read_only: bool) -> Command {
     if read_only {
         // 只读查询不刷新 index，也不应在后台等待终端凭据。
         command.env("GIT_OPTIONAL_LOCKS", "0");
+        command.env("GIT_NO_LAZY_FETCH", "1");
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
     command.stdin(Stdio::null());

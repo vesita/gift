@@ -96,22 +96,33 @@ impl Controller {
     }
 
     pub fn task_context(&self, id: &str) -> GiftResult<TaskContext> {
-        let check = self.task_check(id)?;
+        self.context_from_check(self.task_check(id)?, &BTreeMap::new())
+    }
+
+    pub(super) fn context_from_check(
+        &self,
+        check: super::TaskCheck,
+        bases: &BTreeMap<&str, &str>,
+    ) -> GiftResult<TaskContext> {
         let mut warnings = check.warnings;
         let mut worktrees = Vec::with_capacity(check.worktrees.len());
         for status in check.worktrees {
             let project = self.project(&status.project)?;
-            let base = match project.develop_branch.as_ref() {
-                None => &project.default_branch,
-                Some(develop) => match infer_flow_kind(&project, &status.branch) {
-                    Some(FlowKind::Hotfix) => &project.default_branch,
-                    Some(FlowKind::Feature | FlowKind::Release) => develop,
+            let base = match (
+                bases.get(status.project.as_str()),
+                project.develop_branch.as_ref(),
+            ) {
+                (Some(&base), _) => base.to_owned(),
+                (None, None) => project.default_branch,
+                (None, Some(develop)) => match infer_flow_kind(&project, &status.branch) {
+                    Some(FlowKind::Hotfix) => project.default_branch,
+                    Some(FlowKind::Feature | FlowKind::Release) => develop.clone(),
                     None => {
                         warnings.push(format!(
                             "{} / {} 无法按前缀确定起点，暂用集成分支 {develop} 作参考",
                             status.project, status.branch
                         ));
-                        develop
+                        develop.clone()
                     }
                 },
             };
@@ -121,10 +132,7 @@ impl Controller {
                     status.project, status.branch
                 ));
             }
-            worktrees.push(ContextWorktree {
-                base: base.clone(),
-                status,
-            });
+            worktrees.push(ContextWorktree { base, status });
         }
         Ok(TaskContext {
             root: self.root.clone(),

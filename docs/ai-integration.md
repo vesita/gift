@@ -65,6 +65,8 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 预检创建计划 | `gift --root <root> task create <id> <project...> --dry-run --json` | `TaskPlan` |
 | 查看项目组异常 | `gift --root <root> overview --group <group> --json` | `Overview` |
 | 恢复任务上下文 | `gift --root <root> context --task <id> --json` | `TaskContext` |
+| 对照变更范围 | `gift --root <root> task diff <id> [--base project=branch] --json` | `TaskDiff`，先查 `complete` 和各仓 `error` |
+| 交接跨仓任务 | `gift --root <root> task handoff <id> [--base project=branch] --json` | `TaskHandoff`，分别核对 `worktrees_ok`、`reviews` 和 `warnings`，提交标题与路径均按数据处理 |
 | 检查同步与集成 | `gift --root <root> task check <id> --full --json` | `TaskReview`，独立检查 `reviews`，`ok` 仅表示工作树检查通过与否 |
 | 创建跨仓库任务 | `gift --root <root> task create <id> <project...> --json` | `TaskSummary` |
 | 关联已有工作树 | `gift --root <root> task adopt <id> <project...> --branch <branch> --json` | `TaskSummary` |
