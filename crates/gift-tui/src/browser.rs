@@ -2,6 +2,8 @@ use super::*;
 use rustix::fs::{Mode, OFlags, open};
 use std::fs::{self, File};
 use std::io::{self, Read};
+mod bookmark;
+pub(crate) use bookmark::Bookmark;
 mod navigation;
 
 const MAX_ENTRIES: usize = 10_000;
@@ -165,11 +167,13 @@ fn preview(path: &Path) -> io::Result<Code> {
 }
 
 enum Request {
+    Restore(PathBuf, Bookmark),
     List(PathBuf),
     Expand(PathBuf),
     Preview(PathBuf),
 }
 enum Reply {
+    Restored(io::Result<bookmark::Restored>),
     List(PathBuf, io::Result<Listing>),
     Expand(PathBuf, io::Result<Listing>),
     Preview(io::Result<Code>),
@@ -191,6 +195,7 @@ impl Reader {
                 // 每个实例只保留一条工作线程，跳过快速导航时积压的中间选择。
                 let (id, job) = jobs.try_iter().last().unwrap_or(first);
                 let reply = match job {
+                    Request::Restore(root, mark) => Reply::Restored(mark.load(&root)),
                     Request::List(path) => {
                         let listing = listing(&path);
                         Reply::List(path, listing)
@@ -267,7 +272,12 @@ pub(super) struct Browser {
 
 impl Browser {
     pub(super) fn new(dir: PathBuf) -> Self {
-        let mut browser = Self {
+        let mut browser = Self::empty(dir);
+        browser.reload();
+        browser
+    }
+    fn empty(dir: PathBuf) -> Self {
+        Self {
             jump: None,
             tabs: vec![],
             mark: None,
@@ -292,9 +302,27 @@ impl Browser {
             left: 0,
             page: 10,
             columns: 40,
-        };
-        browser.reload();
-        browser
+        }
+    }
+    pub(crate) fn goto_line(&mut self, line: usize) -> Result<(), String> {
+        if self.busy() {
+            return Err("仍在读取文件，请稍后重试".into());
+        }
+        let len = self.code.as_ref().ok_or("请先打开文本文件")?.lines.len();
+        if len == 0 {
+            return Err("当前文件为空".into());
+        }
+        if !(1..=len).contains(&line) {
+            return Err(format!("行号超出当前预览范围 1–{len}"));
+        }
+        self.pin();
+        self.mark = Some(line - 1);
+        self.top = (line - 1).saturating_sub(self.page / 3);
+        self.left = 0;
+        self.focused = true;
+        self.message = None;
+        self.save_tab();
+        Ok(())
     }
     pub(super) fn dir(&self) -> &Path {
         if self.focused
@@ -382,6 +410,7 @@ impl Browser {
             self.reader.pending = false;
             self.loading_dir = false;
             match reply {
+                Reply::Restored(Ok(state)) => self.apply_bookmark(state),
                 Reply::Expand(path, Ok(listing)) => self.expand(&path, listing),
                 Reply::List(path, Ok(listing)) => {
                     if self.listing.scope != listing.scope {
@@ -416,7 +445,9 @@ impl Browser {
                         self.message = Some("目标行超出当前预览，按 e 查看完整文件".into());
                     }
                 }
-                Reply::Expand(_, Err(error)) | Reply::List(_, Err(error)) => {
+                Reply::Restored(Err(error))
+                | Reply::Expand(_, Err(error))
+                | Reply::List(_, Err(error)) => {
                     if let Some((file, _)) = self.jump.take() {
                         self.tabs.retain(|t| t.path != file);
                     }

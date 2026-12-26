@@ -628,6 +628,8 @@ dependencies = [
  "gift-core",
  "ratatui",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

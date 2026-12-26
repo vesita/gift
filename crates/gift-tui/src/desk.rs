@@ -1,6 +1,7 @@
 use super::*;
 use browser::{Action, Browser};
 use std::io::Write;
+mod workspace;
 
 const LIMIT: usize = 6;
 
@@ -107,6 +108,9 @@ impl Tab {
 
 // 每个工作台持有自己的结果通道。切换根目录时一起丢弃，旧查询无法写入新工作台。
 pub(super) struct Desk {
+    finder: Option<finder::Finder>,
+    last_finder: Option<finder::Finder>,
+    pending_session: Option<workspace::Pending>,
     center: Option<center::Center>,
     reviewing: bool,
     theme: Theme,
@@ -126,6 +130,7 @@ pub(super) struct Desk {
 }
 
 enum Prompt {
+    Line(String),
     Path(String),
     Switch(String, usize),
 }
@@ -159,6 +164,9 @@ impl Desk {
         let reading =
             args.view.is_none() && (args.directory.is_some() || root.as_ref() != Some(&cwd));
         let mut desk = Self {
+            finder: None,
+            last_finder: None,
+            pending_session: None,
             center: None,
             reviewing: false,
             theme: Theme::detect(args.icons, args.color),
@@ -238,6 +246,7 @@ impl Desk {
     fn discover(&mut self) {
         let root = find_root(&self.cwd);
         if root != self.root {
+            self.last_finder = None;
             self.center = None;
             self.reviewing = false;
             self.root = root;
@@ -349,6 +358,12 @@ impl Desk {
     }
 
     pub(super) fn poll(&mut self) -> bool {
+        if let Some(finder) = &mut self.finder {
+            return finder.poll();
+        }
+        if self.pending_session.is_some() {
+            return self.poll_session();
+        }
         if self.reviewing
             && let Some(center) = &mut self.center
         {
@@ -376,8 +391,12 @@ impl Desk {
             }
             self.select_current();
         }
+        for (i, tab) in self.readers.iter_mut().enumerate() {
+            if tab.browser.poll() && i == 0 && self.reading {
+                redraw = true;
+            }
+        }
         if self.reading {
-            redraw |= self.readers[0].browser.poll();
             self.sync_dir();
             if let Some(panel) = &mut self.readers[0].panel {
                 redraw |= panel.poll();
@@ -435,18 +454,24 @@ impl Desk {
     }
 
     pub(super) fn busy(&self) -> bool {
+        if let Some(finder) = &self.finder {
+            return finder.busy();
+        }
+        if self.pending_session.is_some() {
+            return true;
+        }
         if self.reviewing
             && let Some(center) = &self.center
         {
             return center.busy();
         }
         self.locating.is_some()
+            || self.readers.iter().any(|t| t.browser.busy())
             || (self.reading
-                && (self.readers[0].browser.busy()
-                    || self.readers[0]
-                        .history
-                        .as_ref()
-                        .is_some_and(history::History::busy)
+                && (self.readers[0]
+                    .history
+                    .as_ref()
+                    .is_some_and(history::History::busy)
                     || self.readers[0].panel.as_ref().is_some_and(scm::Panel::busy)))
             || self.app.as_ref().is_some_and(|a| {
                 a.loading || a.pending || matches!(a.review, Some(board::Review::Loading))
@@ -488,8 +513,30 @@ impl Desk {
     }
 
     fn prompt_key(&mut self, mut prompt: Prompt, key: KeyCode) {
+        if let Prompt::Line(s) = &mut prompt {
+            match key {
+                KeyCode::Esc => return,
+                KeyCode::Enter => {
+                    let result = s
+                        .parse()
+                        .map_err(|_| "请输入有效行号".to_owned())
+                        .and_then(|n| self.readers[0].browser.goto_line(n));
+                    if let Err(e) = result {
+                        self.notify(e);
+                    }
+                    return;
+                }
+                KeyCode::Backspace => {
+                    s.pop();
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && s.len() < 10 => s.push(c),
+                _ => {}
+            }
+            self.prompt = Some(prompt);
+            return;
+        }
         let (text, idx) = match &mut prompt {
-            Prompt::Path(s) => (s, None),
+            Prompt::Path(s) | Prompt::Line(s) => (s, None),
             Prompt::Switch(s, i) => (s, Some(i)),
         };
         match key {
@@ -539,6 +586,34 @@ impl Desk {
         self.prompt = Some(prompt);
     }
 
+    fn search(&mut self, text: bool) {
+        let trees = if self.reading {
+            workspace::tree_root(self.readers[0].dir())
+                .map(|p| vec![(self.label(p), None, Some(p.to_owned()))])
+        } else if let Some(app) = &self.app {
+            if app.view == View::Tasks {
+                app.task_members().map(|members| {
+                    members
+                        .into_iter()
+                        .map(|(name, branch, path)| (name, Some(branch), path))
+                        .collect()
+                })
+            } else {
+                app.selected_worktree()
+                    .filter(|t| !t.bare)
+                    .map(|t| vec![(self.label(&t.path), t.branch.clone(), Some(t.path.clone()))])
+            }
+        } else {
+            None
+        };
+        if let Some(trees) = trees {
+            self.last_finder = None;
+            self.finder = Some(finder::Finder::new(trees, text));
+        } else {
+            self.notify("请先选择任务或 Git 工作树".into());
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
@@ -547,7 +622,35 @@ impl Desk {
         if ctrl && key.code == KeyCode::Char('c') {
             return true;
         }
+        if self.pending_session.is_some() {
+            return false;
+        }
         self.note.clear();
+        if let Some(finder) = &mut self.finder {
+            if key.code == KeyCode::Esc {
+                self.finder = None;
+            } else if let Some((root, file, line)) = finder.key(key) {
+                self.last_finder = self.finder.take();
+                if !file.is_file()
+                    || !file.canonicalize().is_ok_and(|p| p == file)
+                    || file.parent().and_then(workspace::tree_root) != Some(root.as_path())
+                {
+                    self.notify("文件已变化，请重新搜索".into());
+                    return false;
+                }
+                let current = self.reading
+                    && workspace::tree_root(self.readers[0].dir()) == Some(root.as_path());
+                if current || self.open_tree(&root) {
+                    let tab = &mut self.readers[0];
+                    tab.pane = Pane::Files;
+                    tab.browser.jump(file, line);
+                    if self.last_finder.is_some() {
+                        self.note = "Ctrl+B 返回搜索结果".into();
+                    }
+                }
+            }
+            return false;
+        }
         if self.reviewing
             && let Some(center) = &mut self.center
         {
@@ -587,6 +690,47 @@ impl Desk {
                 || a.add.is_some())
         {
             return a.handle_key(key);
+        }
+        if !self.reading
+            || self.readers[0].pane != Pane::Files
+            || !self.readers[0].browser.editing_input()
+        {
+            match key.code {
+                KeyCode::Char('b') if ctrl => {
+                    self.finder = self.last_finder.take();
+                    if self.finder.is_none() {
+                        self.notify("先按 F 搜全文或 Ctrl+O 找文件".into());
+                    }
+                    return false;
+                }
+                KeyCode::Char('o') if ctrl => {
+                    self.search(false);
+                    return false;
+                }
+                KeyCode::Char('F') => {
+                    self.search(true);
+                    return false;
+                }
+                KeyCode::Char('f')
+                    if ctrl && key.modifiers.contains(event::KeyModifiers::SHIFT) =>
+                {
+                    self.search(true);
+                    return false;
+                }
+                KeyCode::Char('g') if ctrl => {
+                    if self.reading && self.readers[0].pane == Pane::Files {
+                        self.prompt = Some(Prompt::Line(String::new()));
+                    } else {
+                        self.notify("请先打开源码".into());
+                    }
+                    return false;
+                }
+                KeyCode::Char(c @ ('S' | 'R')) if !ctrl => {
+                    self.session(c == 'S');
+                    return false;
+                }
+                _ => {}
+            }
         }
         if ctrl && key.code == KeyCode::Char('p') {
             if self
@@ -825,6 +969,10 @@ impl Desk {
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let theme = &self.theme;
+        if let Some(finder) = &mut self.finder {
+            finder.render(f, f.area(), theme);
+            return;
+        }
         if self.reviewing
             && let Some(center) = &mut self.center
         {
@@ -858,7 +1006,7 @@ impl Desk {
                         match self.readers[0].pane {
                             Pane::Changes => " G 源码  H 历史  Ctrl+P 切换  w 工作台  ",
                             Pane::History { .. } => " H 返回  G 变更  Ctrl+P 切换  w 工作台  ",
-                            Pane::Files => " G 变更  H 历史  Ctrl+P 切换  w 工作台  g 目录  ",
+                            Pane::Files => " Ctrl+O 文件  F 全文  Ctrl+G 行  G 变更  H 历史  Ctrl+P 切换  w 工作台  S 保存  R 恢复  ",
                         },
                         theme.accent_style(),
                     ),
@@ -925,14 +1073,17 @@ impl Desk {
         if let Some(prompt) = &self.prompt {
             let area = f.area();
             let w = area.width.min(96);
-            let h = area.height.min(if matches!(prompt, Prompt::Path(_)) {
-                3
-            } else {
-                14
-            });
+            let h = area
+                .height
+                .min(if matches!(prompt, Prompt::Path(_) | Prompt::Line(_)) {
+                    3
+                } else {
+                    14
+                });
             let popup = Rect::new((area.width - w) / 2, (area.height - h) / 3, w, h);
             f.render_widget(Clear, popup);
             let (title, s) = match prompt {
+                Prompt::Line(s) => ("跳到行 · Enter 确认", s),
                 Prompt::Path(s) => ("打开目录 · Enter 确认", s),
                 Prompt::Switch(s, _) => ("切换工作区 · ↑↓ 选择", s),
             };
@@ -1067,6 +1218,104 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 25)).unwrap();
         let frame = term.draw(|f| d.draw(f)).unwrap();
         frame.buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn task_search_opens_filtered_member_and_accepts_line_numbers() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut c = workspace_with_projects(&root);
+        c.create_task(
+            "lookup",
+            None,
+            vec!["alpha".into(), "beta".into()],
+            gift_core::FlowKind::Feature,
+        )
+        .unwrap();
+        for id in ["alpha", "beta"] {
+            let p = c.worktree_path(id, "feature/lookup").unwrap();
+            fs::write(
+                p.join("same.rs"),
+                format!("first_line\n{}{}_target\n", "padding\n".repeat(98), id),
+            )
+            .unwrap();
+        }
+        let mut d = start(&root);
+        d.workspace(View::Tasks);
+        wait(&mut d);
+        d.app.as_mut().unwrap().filter = Some("alpha".into());
+        press(&mut d, 'F');
+        for ch in "beta_target".chars() {
+            press(&mut d, ch);
+        }
+        wait(&mut d);
+        assert!(screen(&mut d, 110).contains("same.rs"));
+        let enter = KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE);
+        d.key(enter);
+        wait(&mut d);
+        assert!(d.cwd.ends_with("beta/feature/lookup"));
+        assert!(screen(&mut d, 40).contains("beta_target"));
+        d.key(KeyEvent::new(
+            KeyCode::Char('b'),
+            event::KeyModifiers::CONTROL,
+        ));
+        assert!(screen(&mut d, 110).contains("same.rs:100"));
+        d.key(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
+        assert!(d.finder.is_none());
+        d.key(KeyEvent::new(
+            KeyCode::Char('g'),
+            event::KeyModifiers::CONTROL,
+        ));
+        press(&mut d, '1');
+        d.key(enter);
+        assert!(screen(&mut d, 110).contains("first_line"));
+        let tabs = d.readers.len();
+        let slot = d.readers[0].slot;
+        d.key(KeyEvent::new(
+            KeyCode::Char('o'),
+            event::KeyModifiers::CONTROL,
+        ));
+        for ch in "SAME".chars() {
+            press(&mut d, ch);
+        }
+        wait(&mut d);
+        assert!(screen(&mut d, 110).contains("same.rs"));
+        d.key(enter);
+        wait(&mut d);
+        assert_eq!(d.readers.len(), tabs);
+        assert_eq!(d.readers[0].slot, slot);
+    }
+
+    #[test]
+    fn restore_rechecks_registered_trees_and_preserves_slots() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        workspace_with_projects(&root);
+        let mut d = start(&root.join("projects/alpha"));
+        d.open(&root.join("projects/beta"));
+        wait(&mut d);
+        press(&mut d, 'S');
+        wait(&mut d);
+        assert!(d.note.contains("2/2"), "{}", d.note);
+        let mut fresh = start(&root);
+        press(&mut fresh, 'R');
+        wait(&mut fresh);
+        assert_eq!(fresh.readers.len(), 2);
+        assert_eq!(fresh.readers[0].slot, 2);
+        assert!(fresh.cwd.ends_with("projects/beta"));
+        fs::rename(root.join("projects/beta"), root.join("moved")).unwrap();
+        press(&mut fresh, 'R');
+        wait(&mut fresh);
+        assert_eq!(fresh.readers.len(), 1, "{}", fresh.note);
+        assert!(fresh.cwd.ends_with("projects/alpha"));
+        let file = root.join(".gift/tui-session.json");
+        fs::write(&file, "broken").unwrap();
+        for ch in ['R', 'S'] {
+            press(&mut fresh, ch);
+            wait(&mut fresh);
+            assert_eq!(fresh.readers.len(), 1);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "broken");
+        }
     }
 
     #[test]
