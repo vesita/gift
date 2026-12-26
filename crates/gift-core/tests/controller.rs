@@ -1870,6 +1870,7 @@ fn group_registration_validates_projects_and_removes_only_metadata() {
 
 #[test]
 fn task_discover_adopts_attaches_and_reports_status() {
+    use gift_core::model::CandidateKind;
     let temp = TempDir::new().expect("临时目录");
     let one = make_repo(temp.path(), "one", "main");
     let two = make_repo(temp.path(), "two", "main");
@@ -1902,6 +1903,7 @@ fn task_discover_adopts_attaches_and_reports_status() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].branch, "feat/shared");
     assert_eq!(candidates[0].projects.len(), 2);
+    assert_eq!(candidates[0].kind, CandidateKind::New);
 
     let task = control
         .adopt_task(
@@ -1913,6 +1915,10 @@ fn task_discover_adopts_attaches_and_reports_status() {
         .expect("关联任务");
     assert_eq!(task.worktrees.len(), 2);
     assert_eq!(task.description.as_deref(), Some("跨仓库任务"));
+    assert_eq!(
+        control.discover_tasks().unwrap()[0].kind,
+        CandidateKind::Registered
+    );
 
     let path = control.root().join("worktrees/three/feat/shared");
     fs::create_dir_all(path.parent().expect("父目录")).expect("创建工作树父目录");
@@ -1925,6 +1931,17 @@ fn task_discover_adopts_attaches_and_reports_status() {
             "feat/shared",
         ],
     );
+    let partial = control.discover_tasks().unwrap();
+    assert_eq!(partial[0].kind, CandidateKind::Extend);
+    assert_eq!(partial[0].missing, ["three"]);
+    assert_eq!(partial[0].tasks, ["shared"]);
+    control
+        .adopt_task("another", "feat/shared", vec!["three".into()], None)
+        .unwrap();
+    let conflict = control.discover_tasks().unwrap();
+    assert_eq!(conflict[0].kind, CandidateKind::Conflict);
+    assert_eq!(conflict[0].tasks, ["another", "shared"]);
+    control.remove_task("another").unwrap();
     let attached = control
         .attach_task("shared", "three", "feat/shared")
         .expect("追加项目");

@@ -109,8 +109,19 @@ enum Commands {
         json: bool,
     },
 
+    /// 汇总工作树异常和活动任务
+    Overview {
+        /// 只检查指定项目组
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// 输出工作区清单和当前目录上下文
     Context {
+        /// 只读取指定任务的工作树、参考分支和实时状态
+        #[arg(long)]
+        task: Option<String>,
         /// 以 JSON 输出到标准输出
         #[arg(long)]
         json: bool,
@@ -431,6 +442,9 @@ enum TaskCmd {
     },
     /// 从现有 managed 工作树发现同名跨仓库候选
     Discover {
+        /// 包含已完整登记的候选
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -440,6 +454,9 @@ enum TaskCmd {
         projects: Vec<String>,
         #[arg(long, value_enum, default_value = "feature")]
         kind: FlowKindArg,
+        /// 只预检并列出创建计划
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
@@ -474,6 +491,9 @@ enum TaskCmd {
     /// 检查任务工作树是否具备收尾条件
     Check {
         id: String,
+        /// 补充同步、集成和移除诊断，退出码仍由工作树检查决定
+        #[arg(long)]
+        full: bool,
         #[arg(long)]
         json: bool,
     },
@@ -934,8 +954,12 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
-                TaskCmd::Discover { json } => {
-                    let candidates = controller.discover_tasks()?;
+                TaskCmd::Discover { all, json } => {
+                    let mut candidates = controller.discover_tasks()?;
+                    if !all {
+                        candidates
+                            .retain(|c| c.kind != gift_core::model::CandidateKind::Registered);
+                    }
                     if json {
                         print_json(&candidates)
                     } else {
@@ -947,9 +971,34 @@ fn run(cli: Cli) -> GiftResult<()> {
                     id,
                     projects,
                     kind,
+                    dry_run,
                     description,
                     json,
                 } => {
+                    if dry_run {
+                        let plan = controller.plan_task(&id, &projects, kind.into())?;
+                        if json {
+                            return print_json(&plan);
+                        }
+                        println!(
+                            "[dry-run] 任务 {id}，计划创建 {} 个工作树",
+                            plan.entries.len()
+                        );
+                        println!("项目\t起点\t分支\t路径");
+                        for row in plan.entries {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                row.project,
+                                row.base,
+                                row.branch,
+                                row.path.display()
+                            );
+                        }
+                        for warning in plan.warnings {
+                            eprintln!("警告: {warning}");
+                        }
+                        return Ok(());
+                    }
                     let task = controller.create_task(&id, description, projects, kind.into())?;
                     if json {
                         print_json(&task)
@@ -998,13 +1047,28 @@ fn run(cli: Cli) -> GiftResult<()> {
                         Ok(())
                     }
                 }
-                TaskCmd::Check { id, json } => {
-                    let check = controller.task_check(&id)?;
-                    if json {
-                        print_json(&check)?;
+                TaskCmd::Check { id, full, json } => {
+                    let check = if full {
+                        let review = controller.review_task(&id)?;
+                        if json {
+                            print_json(&review)?;
+                        } else {
+                            print_task_check(&review.check, true);
+                            println!("同步与集成（基于本地引用，独立于工作树检查）");
+                            for row in &review.reviews {
+                                println!("  {}\t{}\t{}", row.project, row.branch, row.summary());
+                            }
+                        }
+                        review.check
                     } else {
-                        print_task_check(&check);
-                    }
+                        let check = controller.task_check(&id)?;
+                        if json {
+                            print_json(&check)?;
+                        } else {
+                            print_task_check(&check, false);
+                        }
+                        check
+                    };
                     if check.ok {
                         Ok(())
                     } else {
@@ -1210,9 +1274,64 @@ fn run(cli: Cli) -> GiftResult<()> {
                 Ok(())
             }
         }
-        Commands::Context { json } => {
+        Commands::Overview { group, json } => {
+            let root = resolve_root(cli.root)?;
+            let view = Controller::open(&root)?.overview(group.as_deref())?;
+            if json {
+                return print_json(&view);
+            }
+            println!(
+                "{} · {} 个项目 · {} 个工作树 · {} 个活动任务",
+                group.as_deref().unwrap_or("工作区"),
+                view.projects,
+                view.worktrees,
+                view.active_tasks.len()
+            );
+            println!(
+                "未提交 {}   冲突 {}   操作中 {}   领先上游 {}   落后上游 {}",
+                view.dirty, view.conflicted, view.in_progress, view.ahead, view.behind
+            );
+            if !view.attention.is_empty() {
+                println!("需要关注");
+                print_statuses(&view.attention);
+            }
+            if !view.active_tasks.is_empty() {
+                print_tasks(&view.active_tasks);
+            }
+            for warning in view.warnings {
+                eprintln!("警告: {warning}");
+            }
+            Ok(())
+        }
+        Commands::Context { task, json } => {
             let root = resolve_root(cli.root)?;
             let controller = Controller::open(&root)?;
+            if let Some(task) = task {
+                let ctx = controller.task_context(&task)?;
+                if json {
+                    return print_json(&ctx);
+                }
+                println!("任务 {} · {}", ctx.task.id, ctx.root.display());
+                println!("项目\t分支\t参考分支\t工作区\t路径");
+                for row in ctx.worktrees {
+                    let w = row.status;
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        w.project,
+                        w.branch,
+                        row.base,
+                        check_state(&w),
+                        w.path
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "—".into())
+                    );
+                }
+                for warning in ctx.warnings {
+                    eprintln!("警告: {warning}");
+                }
+                return Ok(());
+            }
             let cwd = std::env::current_dir().map_err(|e| GiftError::io(".", e))?;
             let context = controller.context(&cwd)?;
             if json {
@@ -1563,13 +1682,29 @@ fn print_tasks(tasks: &[TaskSummary]) {
 
 fn print_task_candidates(candidates: &[TaskCandidate]) {
     if candidates.is_empty() {
-        println!("（没有发现跨仓库同名分支候选）");
+        println!("（当前筛选下没有候选任务）");
         return;
     }
     for candidate in candidates {
-        println!("候选任务: {}", candidate.branch);
+        use gift_core::model::CandidateKind;
+        let label = match candidate.kind {
+            CandidateKind::New => "新候选",
+            CandidateKind::Registered => "已登记",
+            CandidateKind::Extend => "可补关联",
+            CandidateKind::Conflict => "多任务关联，需核对",
+        };
+        println!(
+            "{label}  {}  {}",
+            candidate.branch,
+            candidate.tasks.join(", ")
+        );
         for project in &candidate.projects {
-            println!("  {}\t{}", project.project, project.path.display());
+            let mark = if candidate.missing.contains(&project.project) {
+                "未登记"
+            } else {
+                "已登记"
+            };
+            println!("  {}\t{}\t{mark}", project.project, project.path.display());
         }
     }
 }
@@ -1652,33 +1787,46 @@ fn print_context(context: &WorkspaceContext) {
     }
 }
 
-fn print_task_check(check: &TaskCheck) {
+fn check_state(row: &gift_core::TaskCheckWorktree) -> &'static str {
+    if !row.exists {
+        "工作树不存在"
+    } else if !row.managed {
+        "外部工作树"
+    } else if row.conflicted > 0 {
+        "有冲突"
+    } else if row.operation_in_progress {
+        "有进行中操作"
+    } else if row.dirty == Some(true) {
+        "有未提交改动"
+    } else if row.dirty.is_none() || row.error.is_some() {
+        "状态未知"
+    } else {
+        "干净"
+    }
+}
+
+fn print_task_check(check: &TaskCheck, full: bool) {
     println!(
-        "任务收尾检查: {}（{}）",
+        "{}: {}（{}）",
+        if full {
+            "工作树检查"
+        } else {
+            "任务收尾检查"
+        },
         check.task.id,
         if check.ok { "通过" } else { "未通过" }
     );
     for row in &check.worktrees {
-        let state = if !row.exists {
-            "工作树不存在"
-        } else if !row.managed {
-            "外部工作树"
-        } else if row.conflicted > 0 {
-            "有冲突"
-        } else if row.operation_in_progress {
-            "有进行中操作"
-        } else if row.dirty == Some(true) {
-            "有未提交改动"
-        } else {
-            "干净"
-        };
+        let state = check_state(row);
         println!("  {}\t{}\t{}", row.project, row.branch, state);
         if let Some(error) = &row.error {
             println!("    错误: {error}");
         }
     }
-    for warning in &check.warnings {
-        println!("警告: {warning}");
+    if !full {
+        for warning in &check.warnings {
+            println!("警告: {warning}");
+        }
     }
 }
 

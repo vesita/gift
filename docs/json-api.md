@@ -33,7 +33,11 @@
 | `gift dir list --json` | `DirectorySummary[]` |
 | `gift dir remove <id> --json` | `RemovedDirectory` |
 | `gift group add/list/show/remove ... --json` | `GroupSummary` / `GroupSummary[]` / `RemovedGroup` |
-| `gift task discover --json` | `TaskCandidate[]` |
+| `gift task discover [--all] --json` | `TaskCandidate[]` |
+| `gift task create <id> <projects...> --dry-run --json` | `TaskPlan` |
+| `gift overview [--group <id>] --json` | `Overview` |
+| `gift context --task <id> --json` | `TaskContext` |
+| `gift task check <id> --full --json` | `TaskReview` |
 | `gift task create/adopt/attach/archive ... --json` | `TaskSummary` |
 | `gift task list --json` | `TaskSummary[]` |
 | `gift task show/status ... --json` | `TaskStatus` / `TaskStatus[]` |
@@ -294,6 +298,17 @@
 `GroupSummary` 包含 `id`、可选 `description`、`projects`。`TaskSummary` 包含 `id`、可选 `description`、`archived` 和 `worktrees[]`（每项为 `project`、`branch`）。`TaskCandidate` 包含 `branch` 和 `projects[]`（`project`、`path`）。`TaskStatus` 包含 `task`、`worktrees[]` 和 `warnings[]`；工作树状态项包含 `project`、`branch`、可选 `path`、`exists`、`managed`、`dirty`、`operation_in_progress` 和可选 `error`。`task discover` 只返回至少两个 managed 项目共享同名分支的候选，不写清单。
 
 `CurrentLocation` 包含 `project`、`path`、可选 `branch`、`primary`、`managed`、可选 `task` 和 `groups`。`WorkspaceContext` 包含 `root`、可选 `current`、`projects`、`groups`、`tasks`。`EnsureResult` 包含 `created` 和 `worktree`；`created=false` 表示复用了已有 managed 工作树。`TaskCheck` 包含 `task`、`ok`、`worktrees[]` 和 `warnings[]`；工作树项包含存在性、managed、脏状态、`conflicted`、进行中操作、上游/ahead/behind 和可选错误。
+
+### 任务诊断与预览
+
+- `TaskCandidate` 还包含 `kind`、关联任务 ID 数组 `tasks` 和未登记项目 ID 数组 `missing`。按项目和分支精确匹配，包含归档登记。`new` 表示均未登记，`extend` 表示同一任务可补关联，`conflict` 表示涉及多个任务。全部关联到同一个任务的 `registered` 仅在 `--all` 下返回。
+- `TaskPlan.entries[]` 含 `project`、`base`、`branch` 和 `path`。检查 `warnings[]` 中的候选基点及补齐集成分支提示。阻断性错误退出码为 1，预览不预留资源。
+- `Overview` 含可选 `group`、项目数 `projects`、工作树总数 `worktrees`，以及按工作树计的 `dirty`、`ahead`、`behind`、`conflicted`、`in_progress`，各项可重叠。`attention` 是仅保留异常的 `ProjectStatus[]`，`active_tasks` 为范围内活动任务，仅列出选中项目的关联。`warnings[]` 提示缺失的任务工作树。
+- `TaskContext` 含 `root`、`task`、`warnings[]` 和 `worktrees[]`。每项在 `TaskCheck` 工作树字段上增加 `base`，表示按当前配置推断的参考分支。无法唯一识别前缀时检查警告。
+- `TaskReview` 在 `TaskCheck` 上增加 `reviews[]`，按 `project` 和 `branch` 关联。`ok` 和退出码只取决于工作树检查。额外诊断也会进入 `warnings[]`，请独立判断同步与集成状态。
+  - `sync` 取 `in_sync`、`ahead`、`behind`、`diverged`、`no_upstream` 或 `unknown`，非零差距附 `ahead` 或 `behind`。只读取本地引用。
+  - `integration[]` 按 `target` 给出 `status`。`contained` 表示目标包含分支提交，`unconfirmed` 表示祖先关系未能证明集成（例如压缩合并），`unknown` 表示无法查询。空数组表示无法确定目标。
+  - `removal_blockers[]` 可含 `missing`、`unmanaged`、`dirty`、`conflict`、`operation`、`locked`、`prunable`、`current_directory`、`unknown`。空数组仅表示未发现这些阻碍，删除时仍需重新校验。
 
 ## 兼容性
 
