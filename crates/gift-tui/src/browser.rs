@@ -2,11 +2,13 @@ use super::*;
 use rustix::fs::{Mode, OFlags, open};
 use std::fs::{self, File};
 use std::io::{self, Read};
+mod navigation;
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 128 * 1024;
 const MAX_LINES: usize = 4000;
 const MAX_CHARS: usize = 4096;
+const MAX_TABS: usize = 8;
 
 pub(super) enum Action {
     None,
@@ -32,14 +34,32 @@ struct Entry {
     name: String,
     folded: String,
     kind: Kind,
+    depth: usize,
+    expanded: bool,
+    hidden: bool,
 }
 
 struct Listing {
     entries: Vec<Entry>,
     truncated: bool,
+    scope: Option<PathBuf>,
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    if path.canonicalize()? != path {
+        return Err(io::Error::other("目录路径已变化或含符号链接"));
+    }
+    Ok(())
 }
 
 fn listing(path: &Path) -> io::Result<Listing> {
+    check_directory(path)?;
+    let scope = path
+        .ancestors()
+        .find(|p| {
+            p.join(".git").symlink_metadata().is_ok() || p.join(".gift/projects.toml").is_file()
+        })
+        .map(Path::to_owned);
     let mut entries = Vec::new();
     let mut truncated = false;
     for item in fs::read_dir(path)? {
@@ -57,6 +77,9 @@ fn listing(path: &Path) -> io::Result<Listing> {
         let name = clean(&item.file_name().to_string_lossy());
         entries.push(Entry {
             path: item.path(),
+            depth: 0,
+            expanded: false,
+            hidden: name.starts_with('.'),
             folded: name.to_lowercase(),
             name,
             kind,
@@ -64,7 +87,11 @@ fn listing(path: &Path) -> io::Result<Listing> {
     }
     entries
         .sort_unstable_by(|a, b| (a.kind, &a.folded, &a.path).cmp(&(b.kind, &b.folded, &b.path)));
-    Ok(Listing { entries, truncated })
+    Ok(Listing {
+        entries,
+        truncated,
+        scope,
+    })
 }
 
 fn clean(input: &str) -> String {
@@ -88,6 +115,9 @@ struct Code {
 }
 
 fn preview(path: &Path) -> io::Result<Code> {
+    if let Some(parent) = path.parent() {
+        check_directory(parent)?;
+    }
     let flags =
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOCTTY;
     if !fs::symlink_metadata(path)?.is_file() {
@@ -136,10 +166,12 @@ fn preview(path: &Path) -> io::Result<Code> {
 
 enum Request {
     List(PathBuf),
+    Expand(PathBuf),
     Preview(PathBuf),
 }
 enum Reply {
     List(PathBuf, io::Result<Listing>),
+    Expand(PathBuf, io::Result<Listing>),
     Preview(io::Result<Code>),
 }
 
@@ -162,6 +194,10 @@ impl Reader {
                     Request::List(path) => {
                         let listing = listing(&path);
                         Reply::List(path, listing)
+                    }
+                    Request::Expand(path) => {
+                        let result = listing(&path);
+                        Reply::Expand(path, result)
                     }
                     Request::Preview(path) => Reply::Preview(preview(&path)),
                 };
@@ -196,8 +232,19 @@ struct Search {
     current: usize,
 }
 
+#[derive(Default)]
+struct FileTab {
+    path: PathBuf,
+    top: usize,
+    left: usize,
+    query: String,
+    hit: usize,
+    mark: Option<usize>,
+}
+
 pub(super) struct Browser {
-    jump: Option<(PathBuf, usize)>,
+    jump: Option<(PathBuf, Option<usize>)>,
+    tabs: Vec<FileTab>,
     mark: Option<usize>,
     search: Search,
     dir: PathBuf,
@@ -222,6 +269,7 @@ impl Browser {
     pub(super) fn new(dir: PathBuf) -> Self {
         let mut browser = Self {
             jump: None,
+            tabs: vec![],
             mark: None,
             search: Search::default(),
             dir,
@@ -229,6 +277,7 @@ impl Browser {
             listing: Listing {
                 entries: vec![],
                 truncated: false,
+                scope: None,
             },
             visible: vec![],
             selected: 0,
@@ -248,6 +297,12 @@ impl Browser {
         browser
     }
     pub(super) fn dir(&self) -> &Path {
+        if self.focused
+            && let Some(e) = self.current()
+            && let Some(parent) = e.path.parent()
+        {
+            return parent;
+        }
         &self.dir
     }
     pub(super) fn editing_input(&self) -> bool {
@@ -255,6 +310,10 @@ impl Browser {
     }
 
     pub(super) fn jump(&mut self, file: PathBuf, line: usize) {
+        self.save_tab();
+        self.open_file(file, Some(line.saturating_sub(1)));
+    }
+    fn open_file(&mut self, file: PathBuf, line: Option<usize>) {
         let Some(parent) = file.parent() else {
             return;
         };
@@ -264,13 +323,36 @@ impl Browser {
         self.hidden |= file
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
-        self.navigate(parent.to_owned());
-        self.jump = Some((file, line.saturating_sub(1)));
+        if let Some(entry) = self
+            .listing
+            .entries
+            .iter()
+            .find(|entry| entry.path == file && entry.kind == Kind::File)
+        {
+            self.hidden |= entry.hidden;
+            self.jump = None;
+            self.loading_dir = false;
+            self.select_file(&file, line);
+        } else {
+            self.navigate(parent.to_owned());
+            self.jump = Some((file, line));
+        }
     }
     pub(super) fn busy(&self) -> bool {
         self.reader.pending
     }
     pub(super) fn reload(&mut self) {
+        self.save_tab();
+        if self.focused
+            && let Some(entry) = self.current()
+        {
+            let file = entry.path.clone();
+            if let Some(parent) = file.parent() {
+                self.navigate(parent.to_owned());
+                self.jump = Some((file, None));
+                return;
+            }
+        }
         self.navigate(self.dir.clone());
     }
     fn navigate(&mut self, path: PathBuf) {
@@ -300,7 +382,11 @@ impl Browser {
             self.reader.pending = false;
             self.loading_dir = false;
             match reply {
+                Reply::Expand(path, Ok(listing)) => self.expand(&path, listing),
                 Reply::List(path, Ok(listing)) => {
+                    if self.listing.scope != listing.scope {
+                        self.tabs.clear();
+                    }
                     let previous = if path == self.dir {
                         self.current().map(|e| e.path.clone())
                     } else {
@@ -312,32 +398,31 @@ impl Browser {
                     self.dir = path;
                     self.listing = listing;
                     if let Some((file, line)) = self.jump.take() {
-                        self.refilter(Some(&file));
-                        if self
-                            .current()
-                            .is_some_and(|e| e.path == file && e.kind == Kind::File)
-                        {
-                            self.focused = true;
-                            self.mark = Some(line);
-                            self.top = line.saturating_sub(self.page / 3);
-                        } else {
-                            self.reader.cancel();
-                            self.focused = false;
-                            self.message = Some("目标文件不可用或不在目录预览范围内".into());
-                        }
+                        self.select_file(&file, line);
                         return true;
                     }
                     self.refilter(previous.as_deref());
                 }
                 Reply::Preview(Ok(code)) => {
-                    if self.mark.is_some_and(|n| n >= code.lines.len()) {
+                    self.code = Some(code);
+                    if self.mark.is_none() {
+                        self.restore_tab();
+                    }
+                    if self
+                        .mark
+                        .is_some_and(|n| n >= self.code.as_ref().map_or(0, |c| c.lines.len()))
+                    {
                         self.mark = None;
                         self.message = Some("目标行超出当前预览，按 e 查看完整文件".into());
                     }
-                    self.code = Some(code);
                 }
-                Reply::List(_, Err(error)) | Reply::Preview(Err(error)) => {
-                    self.jump = None;
+                Reply::Expand(_, Err(error)) | Reply::List(_, Err(error)) => {
+                    if let Some((file, _)) = self.jump.take() {
+                        self.tabs.retain(|t| t.path != file);
+                    }
+                    self.message = Some(clean(&error.to_string()));
+                }
+                Reply::Preview(Err(error)) => {
                     self.code = None;
                     self.message = Some(clean(&error.to_string()));
                 }
@@ -353,7 +438,7 @@ impl Browser {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| (self.hidden || !e.name.starts_with('.')) && e.folded.contains(&query))
+            .filter(|(_, e)| (self.hidden || !e.hidden) && e.folded.contains(&query))
             .map(|(i, _)| i)
             .collect();
         self.selected = self
@@ -381,7 +466,10 @@ impl Browser {
         if let Some(e) = self.current() {
             match e.kind {
                 Kind::Directory => self.navigate(e.path.clone()),
-                Kind::File => self.focused = true,
+                Kind::File => {
+                    self.pin();
+                    self.focused = true;
+                }
                 _ => {}
             }
         }
@@ -440,6 +528,7 @@ impl Browser {
         if key.modifiers.contains(event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        self.save_tab();
         if self.search.input {
             match key.code {
                 KeyCode::Esc => self.search = Search::default(),
@@ -488,6 +577,11 @@ impl Browser {
             KeyCode::Char('w') => return Action::Workspace,
             KeyCode::Char('g') => return Action::Path,
             _ if self.loading_dir => {}
+            KeyCode::Char('{') => self.switch_tab(false),
+            KeyCode::Char('}') => self.switch_tab(true),
+            KeyCode::Char('X') => self.close_tab(),
+            KeyCode::Right if !self.focused => self.tree_right(),
+            KeyCode::Left if !self.focused => self.tree_left(),
             KeyCode::Char('f')
                 if key.modifiers.contains(event::KeyModifiers::CONTROL) && self.code.is_some() =>
             {
@@ -522,7 +616,7 @@ impl Browser {
             }
             KeyCode::Enter => self.focus_or_enter(),
             KeyCode::Backspace => {
-                if let Some(parent) = self.dir.parent() {
+                if let Some(parent) = self.dir().parent() {
                     self.navigate(parent.to_owned());
                 }
             }
@@ -551,8 +645,15 @@ impl Browser {
         theme: &Theme,
         git: Option<&scm::Panel>,
     ) {
-        let [body, hints] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        let [tabbar, body, hints] = Layout::vertical([
+            Constraint::Length(u16::from(!self.tabs.is_empty() && area.height >= 6)),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        if tabbar.height > 0 {
+            self.render_tabs(frame, tabbar, theme);
+        }
         let compact = body.width < 68;
         let [side, code] = Layout::horizontal([
             Constraint::Length(if compact {
@@ -590,11 +691,11 @@ impl Browser {
         } else if self.loading_dir {
             " 正在读取目录…".into()
         } else if self.focused {
-            " Tab 文件  Ctrl+F 查找  ↑↓ 行  ←→ 列  PgUp/Dn 翻页  e 编辑  Esc 返回".into()
+            " Tab 文件  { } 切换  X 关闭  Ctrl+F 查找  ↑↓ 行  ←→ 列  PgUp/Dn 翻页  e 编辑".into()
         } else if compact {
-            " Enter 打开  / 过滤  . 隐藏  g 路径".into()
+            " ←→ 目录  Enter 打开  / 过滤  . 隐藏".into()
         } else {
-            " Enter 打开  Tab 聚焦  Ctrl+F 查找  Backspace 上级  / 过滤  . 隐藏  r 刷新  o Shell  e 编辑  q 退出".into()
+            " ←→ 展开收起  Enter 打开  Tab 聚焦  Backspace 上级  / 过滤  . 隐藏  r 刷新  o Shell  e 编辑  q 退出".into()
         };
         frame.render_widget(
             Paragraph::new(hint).style(if self.message.is_some() {
@@ -636,6 +737,7 @@ impl Browser {
         let items = self.visible.iter().skip(start).take(self.page).map(|&i| {
             let entry = &self.listing.entries[i];
             let (tag, style) = match entry.kind {
+                Kind::Directory if entry.expanded => ("- ", theme.accent_style()),
                 Kind::Directory => ("+ ", theme.accent_style()),
                 Kind::Link => ("@ ", theme.accent_alt_style()),
                 Kind::Special => ("! ", theme.warning_style()),
@@ -657,6 +759,11 @@ impl Browser {
                     None => ("   ".into(), theme.muted_style()),
                 };
                 spans.push(Span::styled(text, color));
+            }
+            if entry.depth > 0 {
+                spans.push(Span::raw(
+                    "  ".repeat(entry.depth.min(usize::from(area.width) / 5)),
+                ));
             }
             spans.push(Span::styled(tag, style));
             spans.push(Span::styled(entry.name.as_str(), style));
@@ -957,6 +1064,131 @@ mod tests {
         key(&mut b, KeyCode::Tab);
         key(&mut b, KeyCode::Down);
         assert!(b.search.lines.is_empty());
+    }
+    #[test]
+    fn expand_collapse_preserves_siblings_and_skips_links() {
+        let root = tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/nested/a"), "nested").unwrap();
+        fs::write(dir.join("src/.hidden"), "hidden").unwrap();
+        fs::write(dir.join("z"), "sibling").unwrap();
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("link")).unwrap();
+        let mut b = Browser::new(dir.clone());
+        settle(&mut b);
+        for code in [KeyCode::Right, KeyCode::Down, KeyCode::Right, KeyCode::Down] {
+            key(&mut b, code);
+            settle(&mut b);
+        }
+        assert_eq!(b.current().unwrap().depth, 2);
+        assert_eq!(b.visible.len(), 5);
+        assert!(screen(&mut b, 110).contains("nested"));
+        key(&mut b, KeyCode::Enter);
+        assert_eq!(b.dir(), dir.join("src/nested"));
+        key(&mut b, KeyCode::Tab);
+        key(&mut b, KeyCode::Left);
+        key(&mut b, KeyCode::Left);
+        assert_eq!(b.visible.len(), 4);
+        key(&mut b, KeyCode::Left);
+        key(&mut b, KeyCode::Left);
+        assert_eq!(b.visible.len(), 3);
+        key(&mut b, KeyCode::End);
+        key(&mut b, KeyCode::Right);
+        assert!(!b.busy());
+        assert!(b.current().unwrap().kind == Kind::Link);
+        assert!(listing(&dir.join("link")).is_err());
+        assert!(preview(&dir.join("link/nested/a")).is_err());
+        key(&mut b, KeyCode::Home);
+        key(&mut b, KeyCode::Enter);
+        settle(&mut b);
+        assert_eq!(b.dir(), dir.join("src"));
+    }
+    #[test]
+    fn tabs_restore_scroll_and_matches_after_cross_directory_git_jump() {
+        let root = tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for sub in ["one", "two"] {
+            fs::create_dir(dir.join(sub)).unwrap();
+        }
+        let a = dir.join("one/mod.rs");
+        let other = dir.join("two/mod.rs");
+        fs::write(
+            &a,
+            format!("find\n{}find\n{}", "text\n".repeat(40), "text\n".repeat(30)),
+        )
+        .unwrap();
+        fs::write(&other, "second\n".repeat(80)).unwrap();
+        let mut b = Browser::new(dir.join("one"));
+        settle(&mut b);
+        key(&mut b, KeyCode::Enter);
+        b.key(KeyEvent::new(
+            KeyCode::Char('f'),
+            event::KeyModifiers::CONTROL,
+        ));
+        for ch in "find".chars() {
+            key(&mut b, KeyCode::Char(ch));
+        }
+        key(&mut b, KeyCode::Enter);
+        key(&mut b, KeyCode::Char('n'));
+        let top = b.top;
+        b.jump(other.clone(), 45);
+        settle(&mut b);
+        assert_eq!(b.tabs.len(), 2);
+        assert_eq!(b.mark, Some(44));
+        assert_eq!(b.dir(), dir.join("two"));
+        let text = screen(&mut b, 110);
+        assert!(
+            text.contains("45>") && text.contains("one") && text.contains("two"),
+            "{text}"
+        );
+        key(&mut b, KeyCode::Char('{'));
+        settle(&mut b);
+        assert_eq!(b.dir(), dir.join("one"));
+        assert_eq!(b.top, top);
+        assert_eq!(b.search.current, 1);
+        assert_eq!(b.search.lines, [0, 41]);
+        key(&mut b, KeyCode::Char('}'));
+        settle(&mut b);
+        assert_eq!(b.mark, Some(44));
+        key(&mut b, KeyCode::Char('X'));
+        settle(&mut b);
+        assert_eq!(b.current().unwrap().path, a);
+        assert_eq!(b.tabs.len(), 1);
+        assert!(other.exists());
+        key(&mut b, KeyCode::Char('X'));
+        assert!(b.tabs.is_empty());
+        assert!(a.exists());
+    }
+    #[test]
+    fn tabs_are_bounded_and_reset_when_entering_another_git_root() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["one", "two"] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(["init", "-q", name])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut b = Browser::new(root.join("one"));
+        settle(&mut b);
+        for i in 0..=MAX_TABS {
+            let p = root.join("one").join(i.to_string());
+            fs::write(&p, "text").unwrap();
+            b.jump(p, 1);
+            settle(&mut b);
+        }
+        assert_eq!(b.tabs.len(), MAX_TABS);
+        assert!(b.tabs[0].path.ends_with("1"));
+        let other = root.join("two/file");
+        fs::write(&other, "two").unwrap();
+        b.jump(other.clone(), 1);
+        settle(&mut b);
+        assert_eq!(b.tabs.len(), 1);
+        assert_eq!(b.tabs[0].path, other);
     }
     #[test]
     fn code_color_respects_plain_mode() {

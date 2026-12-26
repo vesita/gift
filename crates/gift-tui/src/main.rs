@@ -11,7 +11,9 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 mod board;
 mod browser;
+mod center;
 mod desk;
+mod history;
 mod scm;
 use board::{Board, View};
 use gift_core::{
@@ -1073,9 +1075,9 @@ fn render(frame: &mut Frame, app: &mut App) {
     let footer = Paragraph::new(footer_lines)
         .block(panel_block(
             if app.view == View::Tasks {
-                "T 打开任务  G 变更  f 代码  4 阅读  Ctrl+P 切换"
+                "V 跨仓变更  T 打开任务  H 历史  G 变更  f 代码  4 阅读"
             } else {
-                "G 变更  f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出"
+                "G 变更  H 历史  f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出"
             }
             .into(),
             &theme,
@@ -1202,7 +1204,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(19);
+        let height = area.height.min(20);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -1214,6 +1216,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             Line::from("Enter  进入工作树列表，再按一次定位到项目"),
             Line::from("f 浏览代码   4 返回阅读   g 打开目录"),
             Line::from("G 查看变更   T 打开任务中可见的工作树"),
+            Line::from("V 任务全部仓库变更   H 提交历史"),
             Line::from("阅读时 1–6 切换标签   Ctrl+W 关闭标签"),
             Line::from("Ctrl+P 切换工作树   C 选定目录退出"),
             Line::from("r  刷新"),

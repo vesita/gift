@@ -233,6 +233,21 @@ impl App {
     pub(super) fn group_id(&self) -> Option<&str> {
         self.id_at(self.project_state.selected()?)
     }
+    pub(super) fn task_center(&self) -> Option<center::Center> {
+        if self.view != View::Tasks {
+            return None;
+        }
+        let group = self.board.tasks.get(self.project_state.selected()?)?;
+        let trees = group
+            .rows
+            .iter()
+            .map(|row| {
+                let path = self.resolve(row).map(|w| w.path.clone());
+                (row.project.clone(), row.branch.clone(), path)
+            })
+            .collect();
+        Some(center::Center::new(group.id.clone(), trees))
+    }
     fn rows(&self) -> impl Iterator<Item = &Row> {
         let filter = self.filter.as_ref().map(|s| s.to_lowercase());
         self.project_state
