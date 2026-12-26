@@ -12,6 +12,7 @@ use clap::{Parser, ValueEnum};
 mod board;
 mod browser;
 mod desk;
+mod scm;
 use board::{Board, View};
 use gift_core::{
     Controller, GiftError, GiftResult, Ownership, ProjectStatus, WorktreeAddOptions, WorktreeInfo,
@@ -1071,7 +1072,12 @@ fn render(frame: &mut Frame, app: &mut App) {
     footer_lines.push(key_line);
     let footer = Paragraph::new(footer_lines)
         .block(panel_block(
-            "f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出".into(),
+            if app.view == View::Tasks {
+                "T 打开任务  G 变更  f 代码  4 阅读  Ctrl+P 切换"
+            } else {
+                "G 变更  f 代码  4 阅读  Ctrl+P 切换  g 目录  C 选定退出"
+            }
+            .into(),
             &theme,
         ))
         .wrap(Wrap { trim: true });
@@ -1196,7 +1202,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = frame.area();
         let width = area.width.min(72);
-        let height = area.height.min(17);
+        let height = area.height.min(19);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -1207,6 +1213,8 @@ fn render(frame: &mut Frame, app: &mut App) {
             Line::from("c  在任务视图检查同步、集成和移除阻碍"),
             Line::from("Enter  进入工作树列表，再按一次定位到项目"),
             Line::from("f 浏览代码   4 返回阅读   g 打开目录"),
+            Line::from("G 查看变更   T 打开任务中可见的工作树"),
+            Line::from("阅读时 1–6 切换标签   Ctrl+W 关闭标签"),
             Line::from("Ctrl+P 切换工作树   C 选定目录退出"),
             Line::from("r  刷新"),
             Line::from("Tab  切换焦点"),

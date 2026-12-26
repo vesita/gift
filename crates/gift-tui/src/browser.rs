@@ -197,6 +197,8 @@ struct Search {
 }
 
 pub(super) struct Browser {
+    jump: Option<(PathBuf, usize)>,
+    mark: Option<usize>,
     search: Search,
     dir: PathBuf,
     reader: Reader,
@@ -219,6 +221,8 @@ pub(super) struct Browser {
 impl Browser {
     pub(super) fn new(dir: PathBuf) -> Self {
         let mut browser = Self {
+            jump: None,
+            mark: None,
             search: Search::default(),
             dir,
             reader: Reader::new(),
@@ -246,6 +250,23 @@ impl Browser {
     pub(super) fn dir(&self) -> &Path {
         &self.dir
     }
+    pub(super) fn editing_input(&self) -> bool {
+        self.typing || self.search.input
+    }
+
+    pub(super) fn jump(&mut self, file: PathBuf, line: usize) {
+        let Some(parent) = file.parent() else {
+            return;
+        };
+        self.filter.clear();
+        self.typing = false;
+        self.search = Search::default();
+        self.hidden |= file
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+        self.navigate(parent.to_owned());
+        self.jump = Some((file, line.saturating_sub(1)));
+    }
     pub(super) fn busy(&self) -> bool {
         self.reader.pending
     }
@@ -253,6 +274,7 @@ impl Browser {
         self.navigate(self.dir.clone());
     }
     fn navigate(&mut self, path: PathBuf) {
+        self.jump = None;
         self.loading_dir = true;
         self.message = None;
         self.reader.request(Request::List(path));
@@ -289,10 +311,33 @@ impl Browser {
                     };
                     self.dir = path;
                     self.listing = listing;
+                    if let Some((file, line)) = self.jump.take() {
+                        self.refilter(Some(&file));
+                        if self
+                            .current()
+                            .is_some_and(|e| e.path == file && e.kind == Kind::File)
+                        {
+                            self.focused = true;
+                            self.mark = Some(line);
+                            self.top = line.saturating_sub(self.page / 3);
+                        } else {
+                            self.reader.cancel();
+                            self.focused = false;
+                            self.message = Some("目标文件不可用或不在目录预览范围内".into());
+                        }
+                        return true;
+                    }
                     self.refilter(previous.as_deref());
                 }
-                Reply::Preview(Ok(code)) => self.code = Some(code),
+                Reply::Preview(Ok(code)) => {
+                    if self.mark.is_some_and(|n| n >= code.lines.len()) {
+                        self.mark = None;
+                        self.message = Some("目标行超出当前预览，按 e 查看完整文件".into());
+                    }
+                    self.code = Some(code);
+                }
                 Reply::List(_, Err(error)) | Reply::Preview(Err(error)) => {
+                    self.jump = None;
                     self.code = None;
                     self.message = Some(clean(&error.to_string()));
                 }
@@ -319,6 +364,7 @@ impl Browser {
         self.refresh_preview();
     }
     fn refresh_preview(&mut self) {
+        self.mark = None;
         self.search = Search::default();
         self.reader.cancel();
         self.code = None;
@@ -498,7 +544,13 @@ impl Browser {
         Action::None
     }
 
-    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    pub(super) fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        git: Option<&scm::Panel>,
+    ) {
         let [body, hints] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
         let compact = body.width < 68;
@@ -513,7 +565,7 @@ impl Browser {
         .areas(body);
         self.page = usize::from(body.height.saturating_sub(2)).max(1);
         if side.width > 0 {
-            self.render_tree(frame, side, theme);
+            self.render_tree(frame, side, theme, git);
         }
         if code.width > 0 {
             self.render_code(frame, code, theme);
@@ -553,7 +605,7 @@ impl Browser {
             hints,
         );
     }
-    fn render_tree(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_tree(&self, frame: &mut Frame, area: Rect, theme: &Theme, git: Option<&scm::Panel>) {
         let mut title = format!(" 文件 · {} ", self.visible.len());
         if self.listing.truncated {
             title.push_str("已截断 ");
@@ -589,10 +641,26 @@ impl Browser {
                 Kind::Special => ("! ", theme.warning_style()),
                 Kind::File => ("  ", theme.text_style()),
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(tag, style),
-                Span::styled(entry.name.as_str(), style),
-            ]))
+            let mut spans = vec![];
+            if let Some(panel) = git
+                && panel.root().is_some()
+            {
+                let (text, color) = match panel.badge(&entry.path) {
+                    Some([a, b]) => (
+                        format!("{a}{b} "),
+                        match (a, b) {
+                            ('U', _) => theme.danger_style(),
+                            (_, ' ') => theme.success_style(),
+                            _ => theme.warning_style(),
+                        },
+                    ),
+                    None => ("   ".into(), theme.muted_style()),
+                };
+                spans.push(Span::styled(text, color));
+            }
+            spans.push(Span::styled(tag, style));
+            spans.push(Span::styled(entry.name.as_str(), style));
+            ListItem::new(Line::from(spans))
         });
         let list = List::new(items)
             .block(block)
@@ -658,7 +726,13 @@ impl Browser {
         self.left = self.left.min(code.width.saturating_sub(self.columns));
         let end = (self.top + self.page).min(code.lines.len());
         let numbers = (self.top + 1..=end)
-            .map(|i| Line::styled(format!("{i:>4}  "), theme.muted_style()))
+            .map(|i| {
+                if self.mark == Some(i - 1) {
+                    Line::styled(format!("{i:>4}> "), theme.selected_style(true))
+                } else {
+                    Line::styled(format!("{i:>4}  "), theme.muted_style())
+                }
+            })
             .collect::<Vec<_>>();
         let lines = code.lines[self.top..end]
             .iter()
@@ -761,7 +835,7 @@ mod tests {
     fn screen(b: &mut Browser, width: u16) -> String {
         let theme = Theme::new(ColorMode::None, IconMode::Ascii);
         let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
-        let frame = term.draw(|f| b.render(f, f.area(), &theme)).unwrap();
+        let frame = term.draw(|f| b.render(f, f.area(), &theme, None)).unwrap();
         frame
             .buffer
             .content
