@@ -71,6 +71,8 @@ pub(super) struct Board {
     attention: Vec<Group>,
 }
 
+type TaskMember = (String, String, Option<PathBuf>);
+
 struct Group {
     id: String,
     description: Option<String>,
@@ -233,7 +235,7 @@ impl App {
     pub(super) fn group_id(&self) -> Option<&str> {
         self.id_at(self.project_state.selected()?)
     }
-    pub(super) fn task_center(&self) -> Option<center::Center> {
+    pub(super) fn task_members(&self) -> Option<Vec<TaskMember>> {
         if self.view != View::Tasks {
             return None;
         }
@@ -246,7 +248,13 @@ impl App {
                 (row.project.clone(), row.branch.clone(), path)
             })
             .collect();
-        Some(center::Center::new(group.id.clone(), trees))
+        Some(trees)
+    }
+    pub(super) fn task_center(&self) -> Option<center::Center> {
+        Some(center::Center::new(
+            self.group_id()?.to_owned(),
+            self.task_members()?,
+        ))
     }
     fn rows(&self) -> impl Iterator<Item = &Row> {
         let filter = self.filter.as_ref().map(|s| s.to_lowercase());

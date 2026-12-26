@@ -16,7 +16,8 @@ clap = { workspace = true }
 ratatui = { workspace = true }
 rustix = { workspace = true }
 
-[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

@@ -177,7 +177,7 @@ fn bounded(mut text: String) -> String {
 }
 
 // 逐级相对目录描述符打开，避免状态扫描后父目录或文件被替换为符号链接。
-fn regular_file(root: &Path, path: &Path) -> std::io::Result<File> {
+pub(crate) fn regular_file(root: &Path, path: &Path) -> std::io::Result<File> {
     let flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
     let mut parent = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;

@@ -1,5 +1,20 @@
 use super::*;
 
+impl Listing {
+    pub(super) fn insert_children(&mut self, i: usize, mut children: Listing) {
+        let available = MAX_ENTRIES.saturating_sub(self.entries.len());
+        let entry = &mut self.entries[i];
+        entry.expanded = true;
+        self.truncated |= children.truncated || children.entries.len() > available;
+        children.entries.truncate(available);
+        for child in &mut children.entries {
+            child.depth = entry.depth + 1;
+            child.hidden |= entry.hidden;
+        }
+        self.entries.splice(i + 1..i + 1, children.entries);
+    }
+}
+
 impl Browser {
     pub(super) fn tree_right(&mut self) {
         let Some(entry) = self.current().filter(|e| e.kind == Kind::Directory) else {
@@ -23,7 +38,7 @@ impl Browser {
         }
     }
 
-    pub(super) fn expand(&mut self, path: &Path, mut children: Listing) {
+    pub(super) fn expand(&mut self, path: &Path, children: Listing) {
         if self.listing.scope != children.scope {
             self.message = Some("独立工作区，按 Enter 进入".into());
             return;
@@ -31,19 +46,10 @@ impl Browser {
         let Some(&i) = self.visible.get(self.selected) else {
             return;
         };
-        let available = MAX_ENTRIES - self.listing.entries.len();
-        let entry = &mut self.listing.entries[i];
-        if entry.path != path {
+        if self.listing.entries[i].path != path {
             return;
         }
-        entry.expanded = true;
-        self.listing.truncated |= children.truncated || children.entries.len() > available;
-        children.entries.truncate(available);
-        for child in &mut children.entries {
-            child.depth = entry.depth + 1;
-            child.hidden |= entry.hidden;
-        }
-        self.listing.entries.splice(i + 1..i + 1, children.entries);
+        self.listing.insert_children(i, children);
         self.refilter(Some(path));
     }
 
