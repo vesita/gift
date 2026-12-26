@@ -21,6 +21,10 @@ use crate::model::{
 };
 use crate::repo;
 
+pub mod planning;
+pub mod review;
+pub mod views;
+
 const PROJECTS_DIR: &str = "projects";
 const WORKTREES_DIR: &str = "worktrees";
 const LOGS_DIR: &str = "logs";
@@ -361,6 +365,17 @@ impl Controller {
 
     /// 从现有 managed 工作树发现同名分支的跨仓库候选，不写清单。
     pub fn discover_tasks(&self) -> GiftResult<Vec<TaskCandidate>> {
+        use crate::model::CandidateKind;
+        let tasks = self.tasks()?;
+        let mut registrations = BTreeMap::new();
+        for task in &tasks {
+            for w in &task.worktrees {
+                registrations
+                    .entry((&w.project, &w.branch))
+                    .or_insert_with(Vec::new)
+                    .push(&task.id);
+            }
+        }
         let mut by_branch: BTreeMap<String, Vec<TaskCandidateProject>> = BTreeMap::new();
         for project in self.projects()? {
             for row in self.worktree_topology(&project)? {
@@ -382,7 +397,30 @@ impl Controller {
         Ok(by_branch
             .into_iter()
             .filter(|(_, projects)| projects.len() >= 2)
-            .map(|(branch, projects)| TaskCandidate { branch, projects })
+            .map(|(branch, projects)| {
+                let mut missing = Vec::new();
+                let mut owners = BTreeSet::new();
+                for row in &projects {
+                    if let Some(ids) = registrations.get(&(&row.project, &branch)) {
+                        owners.extend(ids.iter().copied());
+                    } else {
+                        missing.push(row.project.clone());
+                    }
+                }
+                let kind = match owners.len() {
+                    0 => CandidateKind::New,
+                    1 if missing.is_empty() => CandidateKind::Registered,
+                    1 => CandidateKind::Extend,
+                    _ => CandidateKind::Conflict,
+                };
+                TaskCandidate {
+                    branch,
+                    projects,
+                    kind,
+                    tasks: owners.into_iter().cloned().collect(),
+                    missing,
+                }
+            })
             .collect())
     }
 
@@ -526,29 +564,7 @@ impl Controller {
     ) -> GiftResult<TaskSummary> {
         let _lock = self.lock_root()?;
         let mut manifest = self.reload_manifest()?;
-        validate_project_id(id)?;
-        if manifest
-            .tasks
-            .keys()
-            .any(|existing| existing.eq_ignore_ascii_case(id))
-        {
-            return Err(GiftError::TaskExists(id.to_string()));
-        }
-        ensure_name_available(&manifest, id, "task")?;
-        if projects.is_empty() {
-            return Err(GiftError::Other("任务至少需要关联一个项目".to_string()));
-        }
-        let mut seen = BTreeSet::new();
-        for project in &projects {
-            if !manifest.projects.contains_key(project) {
-                return Err(GiftError::ProjectNotFound(project.clone()));
-            }
-            if !seen.insert(project.as_str()) {
-                return Err(GiftError::Other(format!(
-                    "任务 {id} 重复引用项目 {project}"
-                )));
-            }
-        }
+        self.plan_task_in(&manifest, id, &projects, kind)?;
         let mut created = Vec::new();
         for project in &projects {
             match self.flow_add(project, kind, id) {
@@ -739,12 +755,23 @@ impl Controller {
                 behind: None,
                 error: None,
             };
-            match self.list_worktrees(&relation.project) {
+            let topology = self
+                .project(&relation.project)
+                .and_then(|p| self.worktree_topology(&p));
+            match topology {
                 Ok(worktrees) => match worktrees.into_iter().find(|candidate| {
                     candidate.branch.as_deref() == Some(relation.branch.as_str())
                         && !candidate.primary
                 }) {
-                    Some(found) => {
+                    Some(mut found) => {
+                        Self::enrich_worktree(&mut found);
+                        if let Some(error) = found.status_error {
+                            warnings.push(format!(
+                                "{} / {} 状态读取失败：{error}",
+                                relation.project, relation.branch
+                            ));
+                            row.error = Some(error);
+                        }
                         row.path = Some(found.path.clone());
                         row.exists = found.path.exists();
                         row.managed = found.managed;
@@ -1872,6 +1899,38 @@ impl Controller {
         self.worktree_add_locked(id, branch, options)
     }
 
+    fn checked_destination(&self, project: &Project, branch: &str) -> GiftResult<PathBuf> {
+        let worktrees = self.worktree_topology(project)?;
+        if let Some(row) = worktrees
+            .iter()
+            .find(|row| row.branch.as_deref() == Some(branch))
+        {
+            return Err(GiftError::BranchAlreadyCheckedOut {
+                branch: branch.to_string(),
+                path: row.path.clone(),
+            });
+        }
+        let destination = project.worktree_root.join(branch);
+        if destination
+            .try_exists()
+            .map_err(|e| GiftError::io(&destination, e))?
+            || destination.is_symlink()
+        {
+            return Err(GiftError::WorktreePathExists(destination));
+        }
+        if let Some(row) = worktrees
+            .iter()
+            .filter(|row| !row.primary)
+            .find(|row| paths_overlap(&destination, &row.path))
+        {
+            return Err(GiftError::WorktreePathOverlaps(
+                destination,
+                row.path.clone(),
+            ));
+        }
+        Ok(destination)
+    }
+
     fn worktree_add_locked(
         &self,
         id: &str,
@@ -1901,31 +1960,7 @@ impl Controller {
             None
         };
 
-        let worktrees = self.worktree_topology(&project)?;
-        if let Some(row) = worktrees
-            .iter()
-            .find(|row| row.branch.as_deref() == Some(branch))
-        {
-            return Err(GiftError::BranchAlreadyCheckedOut {
-                branch: branch.to_string(),
-                path: row.path.clone(),
-            });
-        }
-
-        let destination = project.worktree_root.join(branch);
-        if destination.exists() {
-            return Err(GiftError::WorktreePathExists(destination));
-        }
-        if let Some(row) = worktrees
-            .iter()
-            .filter(|row| !row.primary)
-            .find(|row| paths_overlap(&destination, &row.path))
-        {
-            return Err(GiftError::WorktreePathOverlaps(
-                destination,
-                row.path.clone(),
-            ));
-        }
+        let destination = self.checked_destination(&project, branch)?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| GiftError::io(parent, e))?;
         }
@@ -2929,6 +2964,14 @@ fn ensure_develop_branch(
     let args = vec!["branch".to_string(), develop.to_string(), start];
     git::run_ok_owned(repo, &args)?;
     Ok(())
+}
+
+fn infer_flow_kind(project: &Project, branch: &str) -> Option<FlowKind> {
+    let mut matches = [FlowKind::Feature, FlowKind::Release, FlowKind::Hotfix]
+        .into_iter()
+        .filter(|kind| branch.starts_with(&flow_prefix(project, *kind)));
+    let kind = matches.next()?;
+    matches.next().is_none().then_some(kind)
 }
 
 fn flow_prefix(project: &Project, kind: FlowKind) -> String {

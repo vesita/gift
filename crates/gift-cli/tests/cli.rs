@@ -868,6 +868,21 @@ fn group_and_task_commands_support_json() {
         "--json",
     ]);
     assert_eq!(group["projects"], serde_json::json!(["one", "two"]));
+    let root = control.to_str().unwrap();
+    let plan = json_stdout(&[
+        "--root",
+        root,
+        "task",
+        "create",
+        "login",
+        "one",
+        "two",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(plan["entries"][0]["branch"], "feat/login");
+    assert_eq!(plan["entries"][1]["base"], "develop");
+    assert!(!control.join("worktrees/one/feat/login").exists());
     let task = json_stdout(&[
         "--root",
         control.to_str().expect("UTF-8 路径"),
@@ -887,7 +902,23 @@ fn group_and_task_commands_support_json() {
         "discover",
         "--json",
     ]);
-    assert_eq!(discovered[0]["branch"], "feat/login");
+    assert_eq!(discovered, serde_json::json!([]));
+    let all = json_stdout(&["--root", root, "task", "discover", "--all", "--json"]);
+    assert_eq!(all[0]["branch"], "feat/login");
+    assert_eq!(all[0]["kind"], "registered");
+    let view = json_stdout(&["--root", root, "overview", "--group", "product", "--json"]);
+    assert_eq!(view["projects"], 2);
+    assert_eq!(view["active_tasks"][0]["id"], "login");
+    let ctx = json_stdout(&["--root", root, "context", "--task", "login", "--json"]);
+    assert_eq!(ctx["worktrees"][0]["base"], "develop");
+    assert_eq!(ctx["worktrees"][0]["managed"], true);
+    let review = json_stdout(&["--root", root, "task", "check", "login", "--full", "--json"]);
+    assert_eq!(review["ok"], true);
+    assert_eq!(review["reviews"][0]["sync"], "no_upstream");
+    assert_eq!(
+        review["reviews"][0]["integration"][0]["status"],
+        "contained"
+    );
     let status = json_stdout(&[
         "--root",
         control.to_str().expect("UTF-8 路径"),
@@ -1005,6 +1036,20 @@ fn here_context_jump_ensure_and_task_check_support_json() {
     .assert()
     .success();
     write(&worktree.join("dirty.txt"), "dirty\n");
+    let full = gift(&[
+        "--root",
+        control.to_str().unwrap(),
+        "task",
+        "check",
+        "login",
+        "--full",
+        "--json",
+    ])
+    .assert()
+    .code(1);
+    let report: serde_json::Value = serde_json::from_slice(&full.get_output().stdout).unwrap();
+    assert_eq!(report["data"]["ok"], false);
+    assert_eq!(report["data"]["reviews"][0]["removal_blockers"][0], "dirty");
     gift(&[
         "--root",
         control.to_str().expect("UTF-8 路径"),

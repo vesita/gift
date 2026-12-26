@@ -168,14 +168,14 @@ gift [--root <控制目录>] group add <项目组> <项目...> [--description <�
 gift [--root <控制目录>] group list [--json]
 gift [--root <控制目录>] group show <项目组> [--json]
 gift [--root <控制目录>] group remove <项目组> [--json]
-gift [--root <控制目录>] task discover [--json]
-gift [--root <控制目录>] task create <任务> <项目...> [--kind feature|release|hotfix] [--description <说明>] [--json]
+gift [--root <控制目录>] task discover [--all] [--json]
+gift [--root <控制目录>] task create <任务> <项目...> [--kind feature|release|hotfix] [--description <说明>] [--dry-run] [--json]
 gift [--root <控制目录>] task adopt <任务> <项目...> --branch <分支> [--description <说明>] [--json]
 gift [--root <控制目录>] task attach <任务> <项目> --branch <分支> [--json]
 gift [--root <控制目录>] task list [--json]
 gift [--root <控制目录>] task show <任务> [--json]
 gift [--root <控制目录>] task status [任务] [--json]
-gift [--root <控制目录>] task check <任务> [--json]
+gift [--root <控制目录>] task check <任务> [--full] [--json]
 gift [--root <控制目录>] task archive <任务> [--undo] [--json]
 gift [--root <控制目录>] task remove <任务> [--json]
 gift [--root <控制目录>] worktree list <项目> [--json]
@@ -187,7 +187,8 @@ gift [--root <控制目录>] worktree rehome <项目> [--dry-run] [--json]
 gift [--root <控制目录>] worktree prune <项目> [--dry-run] [--json]
 gift [--root <控制目录>] status [项目] [--json]
 gift [--root <控制目录>] here [--json]
-gift [--root <控制目录>] context [--json]
+gift [--root <控制目录>] overview [--group <项目组>] [--json]
+gift [--root <控制目录>] context [--task <任务>] [--json]
 gift [--root <控制目录>] jump <任务> [项目] [--json]
 gift [--root <控制目录>] doctor [--json]
 gift shell init <bash|zsh|fish>
@@ -217,11 +218,17 @@ Shell 集成还提供 `gift jump <任务> [项目]` 跳转到任务工作树，�
 ```bash
 gift here --json
 gift context --json
+gift overview --group product
+gift context --task login --json
 ```
+
+`overview` 汇总活动任务和需要关注的工作树，指定项目组时只扫描组内项目。`context --task` 只查询任务关联的工作树，给出路径、实时状态和按当前配置推断的参考分支。
 
 `gift worktree ensure <项目> <分支> [--from <起点>]` 是幂等的：已有 managed 工作树直接返回 `created: false`；分支已存在但缺少工作树时只创建工作树；分支不存在时按 `--from` 或项目默认分支新建。外部工作树和主检出占用分支时拒绝，不覆盖目录。
 
 `gift task check <任务>` 检查任务中所有工作树是否存在、是否 managed、是否有未提交改动、冲突文件或进行中的 Git 操作。通过时退出码为 `0`，未通过时仍输出完整结果但退出码为 `1`，便于 CI 和 Agent 收尾前判断。
+
+`gift task check <任务> --full` 额外列出本地记录的上游差距、目标分支是否包含当前提交和移除阻碍。退出码仍只表示工作树检查结果。压缩合并可能无法通过祖先关系确认，移除前请另行运行 `worktree remove --dry-run`。
 
 ## 项目组与跨仓库任务
 
@@ -237,11 +244,14 @@ gift group list
 ```bash
 # 从现有 managed 工作树发现同名分支候选；只读，不自动登记
 gift task discover
+# 查看全部候选，包括已完整登记的任务
+gift task discover --all
 
 # 把已有 feat/login 工作树登记为任务
 gift task adopt login demo api --branch feat/login
 
 # 新建任务：在各项目按配置的 Gitflow 前缀创建分支和工作树
+gift task create payment demo web --kind feature --dry-run
 gift task create payment demo web --kind feature
 
 # 后续补充仓库
@@ -252,7 +262,9 @@ gift task status payment
 gift task archive payment
 ```
 
-`task create` 在任一项目失败时会尝试回滚本次创建的工作树和本地分支，并报告无法回滚的步骤；不会修改已有工作树、分支或远端。`task archive`、`task remove` 只改任务登记，不删除工作树、分支或项目。`task discover` 只发现至少两个 managed 工作树共享同名分支的候选，登记前由用户确认。
+`task discover` 在至少两个项目的 managed 工作树共享同名分支时给出候选。默认列出新候选、遗漏关联和多任务关联，登记前由用户确认。
+
+`task create --dry-run` 只读预检，列出各项目起点、分支、目标路径和基点警告。正式创建会重新检查，执行失败时尝试回滚本次创建的工作树和任务分支，并报告无法回滚的步骤。`task archive`、`task remove` 只改任务登记。
 
 被项目组或任务引用的项目不能直接移除登记；先移除相关项目组或任务登记，避免留下悬空引用。
 

@@ -61,7 +61,11 @@ gift --root "$root" worktree remove "$project" feat/agent-task --json
 | 移除用户目录登记 | `gift --root <root> dir remove <id> --json` | `RemovedDirectory` |
 | 登记项目组 | `gift --root <root> group add <id> <project...> --json` | `GroupSummary` |
 | 列出项目组 | `gift --root <root> group list --json` | `GroupSummary[]` |
-| 发现跨仓库任务 | `gift --root <root> task discover --json` | `TaskCandidate[]` |
+| 发现跨仓库任务 | `gift --root <root> task discover [--all] --json` | `TaskCandidate[]`，完整列表需 `--all` |
+| 预检创建计划 | `gift --root <root> task create <id> <project...> --dry-run --json` | `TaskPlan` |
+| 查看项目组异常 | `gift --root <root> overview --group <group> --json` | `Overview` |
+| 恢复任务上下文 | `gift --root <root> context --task <id> --json` | `TaskContext` |
+| 检查同步与集成 | `gift --root <root> task check <id> --full --json` | `TaskReview`，独立检查 `reviews`，`ok` 仅表示工作树检查通过与否 |
 | 创建跨仓库任务 | `gift --root <root> task create <id> <project...> --json` | `TaskSummary` |
 | 关联已有工作树 | `gift --root <root> task adopt <id> <project...> --branch <branch> --json` | `TaskSummary` |
 | 查询任务状态 | `gift --root <root> task show <id> --json` | `TaskStatus` |

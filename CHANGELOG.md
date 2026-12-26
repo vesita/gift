@@ -4,6 +4,10 @@
 
 ### 新增
 
+- `overview [--group <组>]` 汇总异常和活动任务，`context --task <任务>` 查询任务工作树的实时上下文。
+- `task create --dry-run` 预览各项目的创建计划，`task check --full` 提供同步、集成与移除诊断。
+- `task discover` 默认隐藏已完整登记的候选，标记遗漏和多任务关联。需要全部候选的脚本请加 `--all`。
+
 - 新增只读 `gift here`/`gift context` 和 `gift jump` 任务跳转；Shell 集成支持 `gift jump` 及 `gift ls`、`gift st`、`gift tasks` 简写。
 - 新增幂等 `gift worktree ensure`：复用已有 managed 工作树，分支存在但工作树缺失时补齐，不覆盖外部或主检出占用。
 - 新增 `gift task check`：只读检查任务工作树存在性、managed 归属、未提交改动、冲突和进行中操作，未通过时退出码为 `1`。

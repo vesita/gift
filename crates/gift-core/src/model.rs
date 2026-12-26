@@ -380,6 +380,18 @@ pub struct TaskSummary {
 pub struct TaskCandidate {
     pub branch: String,
     pub projects: Vec<TaskCandidateProject>,
+    pub kind: CandidateKind,
+    pub tasks: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    New,
+    Registered,
+    Extend,
+    Conflict,
 }
 
 #[derive(Debug, Clone, Serialize)]
